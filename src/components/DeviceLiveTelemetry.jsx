@@ -113,7 +113,9 @@ export default function DeviceLiveTelemetry({
     setDraftIp('');
     setValidationError('');
     setTouched(false);
-    onClear(printerName);
+    if (onClear) {
+      onClear(printerName);
+    }
     setAnnouncement(`${printerLabel} IP cleared.`);
     inputRef.current?.focus();
   };
@@ -130,6 +132,7 @@ export default function DeviceLiveTelemetry({
     onToggleAutoPoll(printerName, !autoPoll);
   };
 
+  const hasClearableIp = Boolean(savedIp || draftIp.trim());
   const showValidationError = Boolean(validationError && (touched || draftIp.trim()));
   const describedBy = showValidationError ? `${hintId} ${errorId}` : hintId;
 
@@ -298,27 +301,28 @@ export default function DeviceLiveTelemetry({
             <span>Auto 20m: {autoPoll ? 'On' : 'Off'}</span>
           </button>
 
-          {savedIp && (
-            <button
-              type="button"
-              onClick={handleClear}
-              className="device-live-btn"
-              style={{
-                minHeight: 44,
-                padding: '0 10px',
-                borderRadius: 10,
-                border: `1px solid ${theme.border}`,
-                background: 'transparent',
-                color: theme.textSecondary,
-                fontSize: 12,
-                fontWeight: 500,
-                cursor: 'pointer',
-                flexShrink: 0
-              }}
-            >
-              Clear
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={!hasClearableIp}
+            onClick={handleClear}
+            className="device-live-btn"
+            style={{
+              minHeight: 44,
+              padding: '0 10px',
+              borderRadius: 10,
+              border: `1px solid ${theme.border}`,
+              background: 'transparent',
+              color: theme.textSecondary,
+              fontSize: 12,
+              fontWeight: 500,
+              cursor: hasClearableIp ? 'pointer' : 'default',
+              opacity: hasClearableIp ? 1 : 0.4,
+              flexShrink: 0,
+              transition: 'opacity 0.15s ease'
+            }}
+          >
+            Clear
+          </button>
         </div>
 
         <div
