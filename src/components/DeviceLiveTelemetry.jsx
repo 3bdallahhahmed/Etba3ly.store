@@ -10,7 +10,7 @@ function formatClockTime(isoString) {
 
 function formatNextCountdown(nextPollAt, nowMs) {
   if (!nextPollAt) return '';
-  const diffMin = Math.max(1, Math.ceil((nextPollAt - nowMs) / 60000));
+  const diffMin = Math.min(20, Math.max(1, Math.ceil((nextPollAt - nowMs) / 60000)));
   return `Next in ${diffMin}m`;
 }
 
