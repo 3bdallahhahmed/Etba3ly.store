@@ -7,6 +7,9 @@
   "scripts": {
     "dev": "vite",
     "argon": "node scripts/ask-argon.mjs",
+    "bridge": "node scripts/printer-bridge.mjs",
+    "bridge:setup": "node scripts/setup-bridge.mjs",
+    "bridge:uninstall": "node scripts/setup-bridge.mjs --uninstall",
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",

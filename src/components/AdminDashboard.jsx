@@ -11,6 +11,9 @@ import {
   getColorHex
 } from '../utils/pricingEngine';
 import GalleryStudioUploader from '../utils/GalleryStudioUploader';
+import DeviceLiveTelemetry from './DeviceLiveTelemetry';
+import { usePrinterLiveMonitor } from '../utils/usePrinterLiveMonitor';
+import { DEVICE_TELEMETRY_SETUP_SQL } from '../utils/printerCloudSync';
 
 // ─────────────────────────────────────────────────────────────
 // Minimalist Apple HIG Icons (1.5px Stroke, SVG Monochrome)
@@ -384,6 +387,22 @@ export default function AdminDashboard({
 
   // Navigation: 'orders' | 'fleet' | 'partners' | 'settings' | 'gallery'
   const [activeNav, setActiveNav] = useState('orders');
+
+  // Direct Wi-Fi live printer telemetry + Supabase cloud sync (on-demand + 20-minute polling)
+  const printerMonitor = usePrinterLiveMonitor(PRINTERS, { supabase, addToast });
+
+  const handleCopyTelemetrySql = async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(DEVICE_TELEMETRY_SETUP_SQL);
+        addToast('Supabase setup SQL copied to clipboard', 'success');
+        return;
+      }
+      addToast('Clipboard unavailable — run supabase/migrations/20261128000000_device_telemetry.sql in SQL Editor.', 'info');
+    } catch {
+      addToast('Failed to copy SQL — run supabase/migrations/20261128000000_device_telemetry.sql in SQL Editor.', 'error');
+    }
+  };
 
   // Search & Filter
   const [searchQuery, setSearchQuery] = useState('');
@@ -2064,193 +2083,200 @@ export default function AdminDashboard({
           {/* ───────────────────────────────────────────────────────── */}
           {activeNav === 'fleet' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-              {/* CC Abdalla Row */}
-              <div style={{
-                background: theme.surface,
-                borderRadius: 12,
-                border: `1px solid ${theme.border}`,
-                padding: isMobile ? '16px' : '20px 24px',
-                display: 'flex',
-                alignItems: isMobile ? 'stretch' : 'center',
-                justifyContent: 'space-between',
-                flexDirection: isMobile ? 'column' : 'row',
-                gap: 16
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                  <div style={{
-                    width: 44,
-                    height: 44,
-                    borderRadius: 10,
-                    background: theme.buttonSecondaryBg,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    color: theme.text,
-                    flexShrink: 0
-                  }}>
-                    <Icons.Fleet />
-                  </div>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span style={{ fontSize: 16, fontWeight: 600, color: theme.text }}>Elegoo Centauri Carbon #1</span>
-                      <span style={{
-                        width: 7,
-                        height: 7,
-                        borderRadius: '50%',
-                        background: fleetData.abdalla.activeJob ? theme.statusOrange : theme.statusGreen,
-                        flexShrink: 0
-                      }} />
-                      <span style={{ fontSize: 12, color: theme.textSecondary }}>
-                        {fleetData.abdalla.activeJob ? 'Printing: ' + fleetData.abdalla.activeJob.ordername : 'Ready'}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: 12, color: theme.textSecondary, marginTop: 2 }}>
-                      Assigned Partner: Abdalla · CoreXY 0.4mm Nozzle
-                    </div>
-                  </div>
-                </div>
-
-                {/* Inline Telemetry Metrics */}
+              {printerMonitor.cloudStatus === 'setup_needed' && (
                 <div style={{
-                  display: isMobile ? 'grid' : 'flex',
-                  gridTemplateColumns: isMobile ? 'repeat(2, 1fr)' : undefined,
-                  gap: isMobile ? 12 : 32,
-                  alignItems: isMobile ? 'stretch' : 'center',
-                  width: isMobile ? '100%' : 'auto'
+                  background: isAppleDark ? 'rgba(255, 159, 10, 0.1)' : 'rgba(255, 149, 0, 0.07)',
+                  borderRadius: 12,
+                  border: `1px solid ${isAppleDark ? 'rgba(255, 159, 10, 0.28)' : 'rgba(255, 149, 0, 0.26)'}`,
+                  padding: isMobile ? '12px 14px' : '12px 18px',
+                  display: 'flex',
+                  flexDirection: isMobile ? 'column' : 'row',
+                  alignItems: isMobile ? 'flex-start' : 'center',
+                  justifyContent: 'space-between',
+                  gap: 12
                 }}>
-                  <div>
-                    <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Hours</div>
-                    <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{fleetData.abdalla.hours} hrs</div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: theme.text }}>
+                      Cloud sync needs one-time Supabase table setup
+                    </span>
+                    <span style={{ fontSize: 12, color: theme.textSecondary }}>
+                      Run the device_telemetry SQL in your Supabase SQL Editor, then click Retry.
+                    </span>
                   </div>
-                  <div>
-                    <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Extruded</div>
-                    <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{fleetData.abdalla.grams} g</div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      onClick={handleCopyTelemetrySql}
+                      style={{
+                        minHeight: 34,
+                        padding: '0 12px',
+                        borderRadius: 8,
+                        border: `1px solid ${theme.border}`,
+                        background: theme.surface,
+                        color: theme.text,
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Copy SQL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={printerMonitor.retryCloudSync}
+                      style={{
+                        minHeight: 34,
+                        padding: '0 12px',
+                        borderRadius: 8,
+                        border: 'none',
+                        background: theme.accent,
+                        color: '#ffffff',
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Retry
+                    </button>
                   </div>
-                  <div>
-                    <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Revenue</div>
-                    <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{fleetData.abdalla.revenue.toFixed(2)} EGP</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Abdalla Profit</div>
-                    <div style={{ fontSize: 15, fontWeight: 700, color: theme.accent, marginTop: 2 }}>{fleetData.abdalla.profit.toFixed(2)} EGP</div>
-                  </div>
-                  <button
-                    onClick={() => {
-                      setQuickOrder(p => ({ ...p, printer: 'CC Abdalla' }));
-                      setIsQuickAddOpen(true);
-                    }}
-                    style={{
-                      padding: '6px 14px',
-                      borderRadius: 980,
-                      fontSize: 12,
-                      fontWeight: 600,
-                      border: `1px solid ${theme.border}`,
-                      background: theme.buttonSecondaryBg,
-                      color: theme.buttonSecondaryText,
-                      cursor: 'pointer',
-                      gridColumn: isMobile ? '1 / -1' : undefined,
-                      width: isMobile ? '100%' : 'auto',
-                      marginTop: isMobile ? 4 : 0
-                    }}
-                  >
-                    + Log Job
-                  </button>
                 </div>
-              </div>
-
-              {/* CC Mazen Row */}
-              <div style={{
-                background: theme.surface,
-                borderRadius: 12,
-                border: `1px solid ${theme.border}`,
-                padding: isMobile ? '16px' : '20px 24px',
-                display: 'flex',
-                alignItems: isMobile ? 'stretch' : 'center',
-                justifyContent: 'space-between',
-                flexDirection: isMobile ? 'column' : 'row',
-                gap: 16
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                  <div style={{
-                    width: 44,
-                    height: 44,
-                    borderRadius: 10,
-                    background: theme.buttonSecondaryBg,
+              )}
+              {[
+                {
+                  key: 'CC Abdalla',
+                  title: 'Elegoo Centauri Carbon #1',
+                  data: fleetData.abdalla,
+                  profitColor: theme.accent
+                },
+                {
+                  key: 'CC Mazen',
+                  title: 'Elegoo Centauri Carbon #2',
+                  data: fleetData.mazen,
+                  profitColor: '#af52de'
+                }
+              ].map((device) => (
+                <div
+                  key={device.key}
+                  style={{
+                    background: theme.surface,
+                    borderRadius: 12,
+                    border: `1px solid ${theme.border}`,
+                    padding: isMobile ? '16px' : '20px 24px',
                     display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    color: theme.text,
-                    flexShrink: 0
+                    flexDirection: 'column',
+                    gap: 16
+                  }}
+                >
+                  <div style={{
+                    display: 'flex',
+                    alignItems: isMobile ? 'stretch' : 'center',
+                    justifyContent: 'space-between',
+                    flexDirection: isMobile ? 'column' : 'row',
+                    gap: 16
                   }}>
-                    <Icons.Fleet />
-                  </div>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span style={{ fontSize: 16, fontWeight: 600, color: theme.text }}>Elegoo Centauri Carbon #2</span>
-                      <span style={{
-                        width: 7,
-                        height: 7,
-                        borderRadius: '50%',
-                        background: fleetData.mazen.activeJob ? theme.statusOrange : theme.statusGreen,
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+                      <div style={{
+                        width: 44,
+                        height: 44,
+                        borderRadius: 10,
+                        background: theme.buttonSecondaryBg,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        color: theme.text,
                         flexShrink: 0
-                      }} />
-                      <span style={{ fontSize: 12, color: theme.textSecondary }}>
-                        {fleetData.mazen.activeJob ? 'Printing: ' + fleetData.mazen.activeJob.ordername : 'Ready'}
-                      </span>
+                      }}>
+                        <Icons.Fleet />
+                      </div>
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span style={{ fontSize: 16, fontWeight: 600, color: theme.text }}>{device.title}</span>
+                          <span style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: '50%',
+                            background: device.data.activeJob ? theme.statusOrange : theme.statusGreen,
+                            flexShrink: 0
+                          }} />
+                          <span style={{ fontSize: 12, color: theme.textSecondary }}>
+                            {device.data.activeJob ? 'Printing: ' + device.data.activeJob.ordername : 'Ready'}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12, color: theme.textSecondary, marginTop: 2 }}>
+                          Assigned Partner: {device.data.partner} · CoreXY 0.4mm Nozzle
+                        </div>
+                      </div>
                     </div>
-                    <div style={{ fontSize: 12, color: theme.textSecondary, marginTop: 2 }}>
-                      Assigned Partner: Mazen · CoreXY 0.4mm Nozzle
-                    </div>
-                  </div>
-                </div>
 
-                {/* Inline Telemetry Metrics */}
-                <div style={{
-                  display: isMobile ? 'grid' : 'flex',
-                  gridTemplateColumns: isMobile ? 'repeat(2, 1fr)' : undefined,
-                  gap: isMobile ? 12 : 32,
-                  alignItems: isMobile ? 'stretch' : 'center',
-                  width: isMobile ? '100%' : 'auto'
-                }}>
-                  <div>
-                    <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Hours</div>
-                    <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{fleetData.mazen.hours} hrs</div>
+                    {/* Inline Telemetry Metrics */}
+                    <div style={{
+                      display: isMobile ? 'grid' : 'flex',
+                      gridTemplateColumns: isMobile ? 'repeat(2, 1fr)' : undefined,
+                      gap: isMobile ? 12 : 32,
+                      alignItems: isMobile ? 'stretch' : 'center',
+                      width: isMobile ? '100%' : 'auto'
+                    }}>
+                      <div>
+                        <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Hours</div>
+                        <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{device.data.hours} hrs</div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Extruded</div>
+                        <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{device.data.grams} g</div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Revenue</div>
+                        <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{device.data.revenue.toFixed(2)} EGP</div>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>{device.data.partner} Profit</div>
+                        <div style={{ fontSize: 15, fontWeight: 700, color: device.profitColor, marginTop: 2 }}>{device.data.profit.toFixed(2)} EGP</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuickOrder(p => ({ ...p, printer: device.key }));
+                          setIsQuickAddOpen(true);
+                        }}
+                        style={{
+                          padding: '6px 14px',
+                          borderRadius: 980,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          border: `1px solid ${theme.border}`,
+                          background: theme.buttonSecondaryBg,
+                          color: theme.buttonSecondaryText,
+                          cursor: 'pointer',
+                          gridColumn: isMobile ? '1 / -1' : undefined,
+                          width: isMobile ? '100%' : 'auto',
+                          marginTop: isMobile ? 4 : 0
+                        }}
+                      >
+                        + Log Job
+                      </button>
+                    </div>
                   </div>
-                  <div>
-                    <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Extruded</div>
-                    <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{fleetData.mazen.grams} g</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Revenue</div>
-                    <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{fleetData.mazen.revenue.toFixed(2)} EGP</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Mazen Profit</div>
-                    <div style={{ fontSize: 15, fontWeight: 700, color: '#af52de', marginTop: 2 }}>{fleetData.mazen.profit.toFixed(2)} EGP</div>
-                  </div>
-                  <button
-                    onClick={() => {
-                      setQuickOrder(p => ({ ...p, printer: 'CC Mazen' }));
-                      setIsQuickAddOpen(true);
-                    }}
-                    style={{
-                      padding: '6px 14px',
-                      borderRadius: 980,
-                      fontSize: 12,
-                      fontWeight: 600,
-                      border: `1px solid ${theme.border}`,
-                      background: theme.buttonSecondaryBg,
-                      color: theme.buttonSecondaryText,
-                      cursor: 'pointer',
-                      gridColumn: isMobile ? '1 / -1' : undefined,
-                      width: isMobile ? '100%' : 'auto',
-                      marginTop: isMobile ? 4 : 0
-                    }}
-                  >
-                    + Log Job
-                  </button>
+
+                  {/* Direct Live IP Status & Progress Row */}
+                  <DeviceLiveTelemetry
+                    printerName={device.key}
+                    printerLabel={device.title}
+                    deviceConfig={printerMonitor.devices[device.key]}
+                    isChecking={Boolean(printerMonitor.checkingMap[device.key])}
+                    nextPollAt={printerMonitor.nextPollAtMap[device.key] || null}
+                    cloudStatus={printerMonitor.cloudStatus}
+                    bridgeOnline={Boolean(printerMonitor.bridgeOnlineMap[device.key])}
+                    bridgeNotice={printerMonitor.bridgeNoticeMap[device.key] || null}
+                    onCheck={printerMonitor.checkPrinter}
+                    onSaveIp={printerMonitor.setPrinterIp}
+                    onToggleAutoPoll={printerMonitor.setPrinterAutoPoll}
+                    onClear={printerMonitor.clearPrinterIp}
+                    theme={theme}
+                    isAppleDark={isAppleDark}
+                    isMobile={isMobile}
+                  />
                 </div>
-              </div>
+              ))}
 
               {/* Total Fleet Odometer */}
               <div style={{

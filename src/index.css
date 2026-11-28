@@ -3912,3 +3912,91 @@ dialog.order-preview-dialog::backdrop {
     width: 100%;
   }
 }
+
+/* =============================================================
+   DEVICES TAB - LIVE HARDWARE TELEMETRY & ACCESSIBLE FORMS
+   ============================================================= */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+.device-live-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  inline-size: 100%;
+  block-size: 6px;
+  border-radius: 999px;
+  background: var(--progress-bar-track, rgba(128, 128, 128, 0.2));
+  --progress-bar-radius: 999px;
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-animation-duration: 1.5s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .device-live-progress {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+}
+
+.device-live-progress:indeterminate {
+  --progress-bar-animation: var(
+    --progress-bar-indeterminate-animation,
+    device-progress-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear
+  );
+}
+
+.device-live-progress:dir(rtl) {
+  --progress-bar-indeterminate-animation: device-progress-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
+}
+
+.device-live-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.device-live-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill, #0071e3);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.3s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+.device-live-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill, #0071e3);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.3s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+@keyframes device-progress-indeterminate {
+  from, to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
+.device-ip-input:focus-visible,
+.device-live-btn:focus-visible {
+  outline: 2px solid #0071e3;
+  outline-offset: 2px;
+}
+
+.device-ip-input:is(:user-invalid, .user-invalid-fallback) {
+  border-color: #ff3b30 !important;
+}
+
