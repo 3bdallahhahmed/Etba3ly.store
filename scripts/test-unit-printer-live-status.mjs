@@ -102,6 +102,7 @@ assert.strictEqual(DEFAULT_POLL_INTERVAL_MS, 20 * 60 * 1000);
   });
   assert.strictEqual(printingTicks.state, 'printing');
   assert.strictEqual(printingTicks.percentage, 45);
+  assert.strictEqual(printingTicks.remainingSeconds, 5033);
 
   // Printing using CurrentLayer / TotalLayer fallback
   const printingLayers = parseSdcpStatusPayload({
@@ -112,17 +113,39 @@ assert.strictEqual(DEFAULT_POLL_INTERVAL_MS, 20 * 60 * 1000);
   });
   assert.strictEqual(printingLayers.state, 'printing');
   assert.strictEqual(printingLayers.percentage, 20);
+  assert.strictEqual(printingLayers.remainingSeconds, null);
+
+  // CC1 V1.4.49 File Detection (Status: 10) and Power-Loss Recovery (Status: 12)
+  const fileDetection = parseSdcpStatusPayload({
+    Status: {
+      CurrentStatus: [0],
+      PrintInfo: { Status: 10, Progress: 0, CurrentTicks: 0, TotalTicks: 1200, Filename: 'part.gcode' }
+    }
+  });
+  assert.strictEqual(fileDetection.state, 'printing');
+  assert.strictEqual(fileDetection.remainingSeconds, 1200);
+
+  const recovery = parseSdcpStatusPayload({
+    Status: {
+      CurrentStatus: [0],
+      PrintInfo: { Status: 12, Progress: 40, CurrentTicks: 400, TotalTicks: 1000, Filename: 'part.gcode' }
+    }
+  });
+  assert.strictEqual(recovery.state, 'printing');
+  assert.strictEqual(recovery.percentage, 40);
+  assert.strictEqual(recovery.remainingSeconds, 600);
 
   // Paused
   const paused = parseSdcpStatusPayload({
     Status: {
       CurrentStatus: [1],
-      PrintInfo: { Status: 6, Progress: 62 }
+      PrintInfo: { Status: 6, Progress: 62, CurrentTicks: 500, TotalTicks: 1300 }
     }
   });
   assert.strictEqual(paused.state, 'paused');
   assert.strictEqual(paused.stateLabel, 'Paused');
   assert.strictEqual(paused.percentage, 62);
+  assert.strictEqual(paused.remainingSeconds, 800);
 
   // Stopping early (Status: 4 at 30%) should NOT falsely report Completed 100%
   const stoppingMidway = parseSdcpStatusPayload({
@@ -133,6 +156,18 @@ assert.strictEqual(DEFAULT_POLL_INTERVAL_MS, 20 * 60 * 1000);
   });
   assert.strictEqual(stoppingMidway.state, 'idle');
   assert.strictEqual(stoppingMidway.percentage, 0);
+  assert.strictEqual(stoppingMidway.remainingSeconds, null);
+
+  // CC1 V1.4.49 Stopped / Cancelled (Status: 8) must map to idle even if CurrentStatus != [0]
+  const stoppedCc1 = parseSdcpStatusPayload({
+    Status: {
+      CurrentStatus: [8],
+      PrintInfo: { Status: 8, Progress: 35, CurrentTicks: 2000, TotalTicks: 15621 }
+    }
+  });
+  assert.strictEqual(stoppedCc1.state, 'idle');
+  assert.strictEqual(stoppedCc1.percentage, 0);
+  assert.strictEqual(stoppedCc1.remainingSeconds, null);
 
   // Completed (Status: 4 at 100%)
   const completed = parseSdcpStatusPayload({
@@ -143,21 +178,34 @@ assert.strictEqual(DEFAULT_POLL_INTERVAL_MS, 20 * 60 * 1000);
   });
   assert.strictEqual(completed.state, 'completed');
   assert.strictEqual(completed.percentage, 100);
+  assert.strictEqual(completed.remainingSeconds, 0);
+
+  // CC1 V1.4.49 Completed (Status: 9) maps to completed 100% / 0s even if Progress: 99 and CurrentTicks < TotalTicks (e.g. 160% speed)
+  const completedFast = parseSdcpStatusPayload({
+    Status: {
+      CurrentStatus: [0],
+      PrintInfo: { Status: 9, Progress: 99, CurrentTicks: 11000, TotalTicks: 15621, PrintSpeedPct: 160 }
+    }
+  });
+  assert.strictEqual(completedFast.state, 'completed');
+  assert.strictEqual(completedFast.percentage, 100);
+  assert.strictEqual(completedFast.remainingSeconds, 0);
 
   // Error
   const errState = parseSdcpStatusPayload({
     Status: {
       CurrentStatus: [1],
-      PrintInfo: { Status: 13, ErrorNumber: 5, Progress: 55 }
+      PrintInfo: { Status: 13, ErrorNumber: 5, Progress: 55, CurrentTicks: 500, TotalTicks: 1000 }
     }
   });
   assert.strictEqual(errState.state, 'error');
   assert.strictEqual(errState.stateLabel, 'Error');
+  assert.strictEqual(errState.remainingSeconds, null);
 
   // Attributes frame without Status returns null
   assert.strictEqual(parseSdcpStatusPayload({ Topic: 'sdcp/attributes/123', Data: { Attributes: {} } }), null);
 
-  console.log('[PASS] parseSdcpStatusPayload handles Idle, Printing (Progress/Ticks/Layers), Paused, Completed, Error');
+  console.log('[PASS] parseSdcpStatusPayload handles Idle, Printing (Progress/Ticks/Layers/Status 10 & 12), Paused, Stopped (8), Completed (4 & 9), Error, and remainingSeconds');
 }
 
 // 5. Moonraker fallback payload parsing
