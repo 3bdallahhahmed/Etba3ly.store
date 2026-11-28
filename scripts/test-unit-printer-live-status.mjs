@@ -9,6 +9,17 @@ import {
   loadDeviceLiveConfigs,
   saveDeviceLiveConfigs
 } from '../src/utils/printerLiveStatus.js';
+import {
+  DEVICE_TELEMETRY_SETUP_SQL,
+  isMissingTelemetryTableError,
+  isBridgeOnline,
+  rowToDeviceConfig,
+  deviceConfigToRow,
+  fetchCloudDeviceTelemetry,
+  upsertCloudDeviceTelemetry,
+  clearCloudDeviceTelemetry,
+  subscribeCloudDeviceTelemetry
+} from '../src/utils/printerCloudSync.js';
 
 console.log('Running Printer Live Status Unit Tests...\n');
 
@@ -324,6 +335,235 @@ assert.strictEqual(DEFAULT_POLL_INTERVAL_MS, 20 * 60 * 1000);
   assert.strictEqual(loaded['CC Abdalla'].ip, '192.168.1.77');
   assert.strictEqual(loaded['CC Abdalla'].autoPoll, true);
   console.log('[PASS] Device IP configs persist and load cleanly');
+}
+
+// 8. printerCloudSync helpers: SQL, missing-table detection, bridge heartbeat, row <-> config mapping
+{
+  assert.ok(DEVICE_TELEMETRY_SETUP_SQL.includes('CREATE TABLE IF NOT EXISTS public.device_telemetry'));
+  assert.ok(DEVICE_TELEMETRY_SETUP_SQL.includes('Admins can manage device telemetry'));
+  assert.ok(DEVICE_TELEMETRY_SETUP_SQL.includes('supabase_realtime'));
+
+  // isMissingTelemetryTableError
+  assert.strictEqual(
+    isMissingTelemetryTableError({
+      code: 'PGRST205',
+      message: "Could not find the table 'public.device_telemetry' in the schema cache"
+    }),
+    true
+  );
+  assert.strictEqual(
+    isMissingTelemetryTableError({
+      code: '42P01',
+      message: 'relation "public.device_telemetry" does not exist'
+    }),
+    true
+  );
+  assert.strictEqual(
+    isMissingTelemetryTableError({
+      status: 404,
+      message: 'device_telemetry not found in schema cache'
+    }),
+    true
+  );
+  assert.strictEqual(
+    isMissingTelemetryTableError({
+      code: '42501',
+      message: 'new row violates row-level security policy for table "device_telemetry"'
+    }),
+    false
+  );
+  assert.strictEqual(isMissingTelemetryTableError({ message: 'Failed to fetch' }), false);
+  assert.strictEqual(isMissingTelemetryTableError(null), false);
+
+  // isBridgeOnline
+  const baseNow = Date.parse('2026-11-28T18:00:00.000Z');
+  assert.strictEqual(isBridgeOnline('2026-11-28T17:59:30.000Z', baseNow), true);
+  assert.strictEqual(isBridgeOnline('2026-11-28T17:57:05.000Z', baseNow), true);
+  assert.strictEqual(isBridgeOnline('2026-11-28T17:55:00.000Z', baseNow), false);
+  assert.strictEqual(isBridgeOnline(null, baseNow), false);
+  assert.strictEqual(isBridgeOnline('invalid-timestamp', baseNow), false);
+
+  // rowToDeviceConfig
+  assert.strictEqual(rowToDeviceConfig(null), null);
+
+  const clearedCfg = rowToDeviceConfig({
+    printer_name: 'CC Abdalla',
+    ip: '',
+    auto_poll: true,
+    state: null,
+    state_label: null,
+    percentage: null,
+    remaining_seconds: null,
+    filename: '',
+    protocol: null,
+    last_error: null,
+    error_code: null,
+    checked_at: null,
+    check_requested_at: null,
+    bridge_heartbeat_at: '2026-11-28T17:59:30.000Z',
+    updated_at: '2026-11-28T17:59:30.000Z'
+  });
+  assert.strictEqual(clearedCfg.ip, '');
+  assert.strictEqual(clearedCfg.autoPoll, true);
+  assert.strictEqual(clearedCfg.lastResult, null);
+  assert.strictEqual(clearedCfg.bridgeHeartbeatAt, '2026-11-28T17:59:30.000Z');
+
+  const printingCfg = rowToDeviceConfig({
+    printer_name: 'CC Abdalla',
+    ip: '172.25.67.35',
+    auto_poll: false,
+    state: 'printing',
+    state_label: 'Printing',
+    percentage: 79,
+    remaining_seconds: 6056,
+    filename: 'hand.gcode',
+    protocol: 'sdcp',
+    last_error: null,
+    error_code: null,
+    checked_at: '2026-11-28T17:58:00.000Z',
+    check_requested_at: '2026-11-28T17:57:55.000Z',
+    bridge_heartbeat_at: '2026-11-28T17:59:30.000Z',
+    updated_at: '2026-11-28T17:58:00.000Z'
+  });
+  assert.strictEqual(printingCfg.ip, '172.25.67.35');
+  assert.strictEqual(printingCfg.autoPoll, false);
+  assert.strictEqual(printingCfg.lastResult.ok, true);
+  assert.strictEqual(printingCfg.lastResult.state, 'printing');
+  assert.strictEqual(printingCfg.lastResult.stateLabel, 'Printing');
+  assert.strictEqual(printingCfg.lastResult.percentage, 79);
+  assert.strictEqual(printingCfg.lastResult.remainingSeconds, 6056);
+  assert.strictEqual(printingCfg.lastResult.filename, 'hand.gcode');
+  assert.strictEqual(printingCfg.lastResult.protocol, 'sdcp');
+  assert.strictEqual(printingCfg.lastResult.checkedAt, '2026-11-28T17:58:00.000Z');
+  assert.strictEqual(printingCfg.lastResult.error, null);
+
+  const offlineCfg = rowToDeviceConfig({
+    printer_name: 'CC Mazen',
+    ip: '172.25.67.40',
+    auto_poll: true,
+    state: 'offline',
+    state_label: 'Offline',
+    percentage: null,
+    remaining_seconds: null,
+    filename: '',
+    protocol: null,
+    last_error: 'Printer unreachable.',
+    error_code: 'UNREACHABLE',
+    checked_at: '2026-11-28T17:58:00.000Z'
+  });
+  assert.strictEqual(offlineCfg.lastResult.ok, false);
+  assert.strictEqual(offlineCfg.lastResult.state, 'offline');
+  assert.strictEqual(offlineCfg.lastResult.error, 'Printer unreachable.');
+  assert.strictEqual(offlineCfg.lastResult.code, 'UNREACHABLE');
+
+  // deviceConfigToRow
+  const fullRow = deviceConfigToRow(
+    'CC Abdalla',
+    {
+      ip: '172.25.67.35',
+      autoPoll: true,
+      lastResult: {
+        ok: true,
+        protocol: 'sdcp',
+        state: 'printing',
+        stateLabel: 'Printing',
+        percentage: 82.4,
+        remainingSeconds: 4100.2,
+        filename: 'part.gcode',
+        checkedAt: '2026-11-28T17:59:00.000Z',
+        error: null,
+        code: null
+      }
+    },
+    {
+      check_requested_at: '2026-11-28T17:58:58.000Z',
+      bridge_heartbeat_at: '2026-11-28T17:59:01.000Z'
+    }
+  );
+  assert.strictEqual(fullRow.printer_name, 'CC Abdalla');
+  assert.strictEqual(fullRow.ip, '172.25.67.35');
+  assert.strictEqual(fullRow.auto_poll, true);
+  assert.strictEqual(fullRow.state, 'printing');
+  assert.strictEqual(fullRow.state_label, 'Printing');
+  assert.strictEqual(fullRow.percentage, 82);
+  assert.strictEqual(fullRow.remaining_seconds, 4100);
+  assert.strictEqual(fullRow.filename, 'part.gcode');
+  assert.strictEqual(fullRow.protocol, 'sdcp');
+  assert.strictEqual(fullRow.last_error, null);
+  assert.strictEqual(fullRow.error_code, null);
+  assert.strictEqual(fullRow.checked_at, '2026-11-28T17:59:00.000Z');
+  assert.strictEqual(fullRow.check_requested_at, '2026-11-28T17:58:58.000Z');
+  assert.strictEqual(fullRow.bridge_heartbeat_at, '2026-11-28T17:59:01.000Z');
+  assert.ok(typeof fullRow.updated_at === 'string' && fullRow.updated_at.length > 0);
+
+  // Partial request row must not wipe existing telemetry fields
+  const requestOnlyRow = deviceConfigToRow(
+    'CC Abdalla',
+    { ip: '172.25.67.35', autoPoll: false },
+    { check_requested_at: '2026-11-28T18:00:00.000Z' }
+  );
+  assert.strictEqual(requestOnlyRow.auto_poll, false);
+  assert.strictEqual(requestOnlyRow.check_requested_at, '2026-11-28T18:00:00.000Z');
+  assert.strictEqual('state' in requestOnlyRow, false);
+  assert.strictEqual('percentage' in requestOnlyRow, false);
+
+  // Cloud wrapper resilience (never throws)
+  const noClientFetch = await fetchCloudDeviceTelemetry(null);
+  assert.strictEqual(noClientFetch.ok, false);
+  assert.strictEqual(noClientFetch.setupNeeded, false);
+  assert.deepStrictEqual(noClientFetch.data, []);
+
+  const missingTableSupabase = {
+    from: () => ({
+      select: () => ({
+        order: async () => ({
+          data: null,
+          error: { code: 'PGRST205', message: "Could not find the table 'public.device_telemetry' in the schema cache" }
+        })
+      }),
+      upsert: () => ({
+        select: () => ({
+          maybeSingle: async () => ({
+            data: null,
+            error: { code: 'PGRST205', message: "Could not find the table 'public.device_telemetry' in the schema cache" }
+          })
+        })
+      })
+    })
+  };
+  const missingFetch = await fetchCloudDeviceTelemetry(missingTableSupabase);
+  assert.strictEqual(missingFetch.ok, false);
+  assert.strictEqual(missingFetch.setupNeeded, true);
+
+  const missingUpsert = await upsertCloudDeviceTelemetry(missingTableSupabase, { printer_name: 'CC Abdalla', ip: '1.2.3.4' });
+  assert.strictEqual(missingUpsert.ok, false);
+  assert.strictEqual(missingUpsert.setupNeeded, true);
+
+  let clearedPayload = null;
+  const okClearSupabase = {
+    from: () => ({
+      upsert: (payload) => {
+        clearedPayload = payload;
+        return {
+          select: () => ({
+            maybeSingle: async () => ({ data: payload, error: null })
+          })
+        };
+      }
+    })
+  };
+  const clearRes = await clearCloudDeviceTelemetry(okClearSupabase, 'CC Abdalla');
+  assert.strictEqual(clearRes.ok, true);
+  assert.strictEqual(clearedPayload.printer_name, 'CC Abdalla');
+  assert.strictEqual(clearedPayload.ip, '');
+  assert.strictEqual(clearedPayload.state, null);
+  assert.strictEqual(clearedPayload.percentage, null);
+
+  const noopUnsub = subscribeCloudDeviceTelemetry(null, () => {});
+  assert.strictEqual(typeof noopUnsub, 'function');
+  noopUnsub();
+
+  console.log('[PASS] printerCloudSync helpers handle mapping, missing-table errors, heartbeats, and safe cloud calls');
 }
 
 console.log('\nAll Printer Live Status tests passed!');

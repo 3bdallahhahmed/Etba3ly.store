@@ -13,6 +13,7 @@ import {
 import GalleryStudioUploader from '../utils/GalleryStudioUploader';
 import DeviceLiveTelemetry from './DeviceLiveTelemetry';
 import { usePrinterLiveMonitor } from '../utils/usePrinterLiveMonitor';
+import { DEVICE_TELEMETRY_SETUP_SQL } from '../utils/printerCloudSync';
 
 // ─────────────────────────────────────────────────────────────
 // Minimalist Apple HIG Icons (1.5px Stroke, SVG Monochrome)
@@ -387,8 +388,21 @@ export default function AdminDashboard({
   // Navigation: 'orders' | 'fleet' | 'partners' | 'settings' | 'gallery'
   const [activeNav, setActiveNav] = useState('orders');
 
-  // Direct Wi-Fi live printer telemetry (on-demand + 20-minute polling)
-  const printerMonitor = usePrinterLiveMonitor(PRINTERS, { addToast });
+  // Direct Wi-Fi live printer telemetry + Supabase cloud sync (on-demand + 20-minute polling)
+  const printerMonitor = usePrinterLiveMonitor(PRINTERS, { supabase, addToast });
+
+  const handleCopyTelemetrySql = async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(DEVICE_TELEMETRY_SETUP_SQL);
+        addToast('Supabase setup SQL copied to clipboard', 'success');
+        return;
+      }
+      addToast('Clipboard unavailable — run supabase/migrations/20261128000000_device_telemetry.sql in SQL Editor.', 'info');
+    } catch {
+      addToast('Failed to copy SQL — run supabase/migrations/20261128000000_device_telemetry.sql in SQL Editor.', 'error');
+    }
+  };
 
   // Search & Filter
   const [searchQuery, setSearchQuery] = useState('');
@@ -2069,6 +2083,64 @@ export default function AdminDashboard({
           {/* ───────────────────────────────────────────────────────── */}
           {activeNav === 'fleet' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              {printerMonitor.cloudStatus === 'setup_needed' && (
+                <div style={{
+                  background: isAppleDark ? 'rgba(255, 159, 10, 0.1)' : 'rgba(255, 149, 0, 0.07)',
+                  borderRadius: 12,
+                  border: `1px solid ${isAppleDark ? 'rgba(255, 159, 10, 0.28)' : 'rgba(255, 149, 0, 0.26)'}`,
+                  padding: isMobile ? '12px 14px' : '12px 18px',
+                  display: 'flex',
+                  flexDirection: isMobile ? 'column' : 'row',
+                  alignItems: isMobile ? 'flex-start' : 'center',
+                  justifyContent: 'space-between',
+                  gap: 12
+                }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: theme.text }}>
+                      Cloud sync needs one-time Supabase table setup
+                    </span>
+                    <span style={{ fontSize: 12, color: theme.textSecondary }}>
+                      Run the device_telemetry SQL in your Supabase SQL Editor, then click Retry.
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      onClick={handleCopyTelemetrySql}
+                      style={{
+                        minHeight: 34,
+                        padding: '0 12px',
+                        borderRadius: 8,
+                        border: `1px solid ${theme.border}`,
+                        background: theme.surface,
+                        color: theme.text,
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Copy SQL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={printerMonitor.retryCloudSync}
+                      style={{
+                        minHeight: 34,
+                        padding: '0 12px',
+                        borderRadius: 8,
+                        border: 'none',
+                        background: theme.accent,
+                        color: '#ffffff',
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              )}
               {[
                 {
                   key: 'CC Abdalla',
@@ -2192,6 +2264,9 @@ export default function AdminDashboard({
                     deviceConfig={printerMonitor.devices[device.key]}
                     isChecking={Boolean(printerMonitor.checkingMap[device.key])}
                     nextPollAt={printerMonitor.nextPollAtMap[device.key] || null}
+                    cloudStatus={printerMonitor.cloudStatus}
+                    bridgeOnline={Boolean(printerMonitor.bridgeOnlineMap[device.key])}
+                    bridgeNotice={printerMonitor.bridgeNoticeMap[device.key] || null}
                     onCheck={printerMonitor.checkPrinter}
                     onSaveIp={printerMonitor.setPrinterIp}
                     onToggleAutoPoll={printerMonitor.setPrinterAutoPoll}

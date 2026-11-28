@@ -20,6 +20,9 @@ export default function DeviceLiveTelemetry({
   deviceConfig,
   isChecking = false,
   nextPollAt = null,
+  cloudStatus = 'idle',
+  bridgeOnline = false,
+  bridgeNotice = null,
   onCheck,
   onSaveIp,
   onToggleAutoPoll,
@@ -132,7 +135,21 @@ export default function DeviceLiveTelemetry({
     onToggleAutoPoll(printerName, !autoPoll);
   };
 
+  const handleDirectLanCheck = async () => {
+    const parsed = parsePrinterTarget(savedIp || draftIp);
+    if (!parsed.valid || !onCheck) return;
+    setValidationError('');
+    setDraftIp(parsed.cleanDisplay);
+    const res = await onCheck(printerName, parsed.cleanDisplay, { forceDirect: true });
+    if (res?.ok) {
+      setAnnouncement(`${printerLabel}: ${res.stateLabel}, ${res.percentage}%`);
+    } else if (res?.error) {
+      setAnnouncement(`${printerLabel}: ${res.error}`);
+    }
+  };
+
   const hasClearableIp = Boolean(savedIp || draftIp.trim());
+  const canDirectLan = Boolean(savedIp || parsePrinterTarget(draftIp).valid);
   const showValidationError = Boolean(validationError && (touched || draftIp.trim()));
   const describedBy = showValidationError ? `${hintId} ${errorId}` : hintId;
 
@@ -188,7 +205,7 @@ export default function DeviceLiveTelemetry({
           minWidth: 0
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <label
             htmlFor={inputId}
             style={{
@@ -201,9 +218,45 @@ export default function DeviceLiveTelemetry({
           >
             Printer Wi-Fi IP
           </label>
-          <span id={hintId} style={{ fontSize: 11, color: theme.textMuted }}>
-            Elegoo Centauri Carbon LAN IP
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {cloudStatus === 'ready' && (
+              <span style={{
+                fontSize: 10.5,
+                fontWeight: 600,
+                padding: '2px 7px',
+                borderRadius: 980,
+                background: isAppleDark ? 'rgba(41, 151, 255, 0.14)' : 'rgba(0, 113, 227, 0.08)',
+                color: theme.accent
+              }}>
+                Cloud Sync
+              </span>
+            )}
+            {cloudStatus === 'ready' && bridgeOnline && (
+              <span style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: 10.5,
+                fontWeight: 600,
+                padding: '2px 7px',
+                borderRadius: 980,
+                background: isAppleDark ? 'rgba(48, 209, 88, 0.14)' : 'rgba(52, 199, 89, 0.1)',
+                color: theme.statusGreen
+              }}>
+                <span style={{
+                  width: 5,
+                  height: 5,
+                  borderRadius: '50%',
+                  background: theme.statusGreen,
+                  flexShrink: 0
+                }} />
+                <span>Bridge: Online</span>
+              </span>
+            )}
+            <span id={hintId} style={{ fontSize: 11, color: theme.textMuted }}>
+              Elegoo Centauri Carbon LAN IP
+            </span>
+          </div>
         </div>
 
         <div style={{
@@ -418,6 +471,47 @@ export default function DeviceLiveTelemetry({
             lineHeight: 1.45
           }}>
             Enter your printer IP above and click Check to read Idle or Printing state and progress percentage.
+          </div>
+        )}
+
+        {bridgeNotice && (
+          <div style={{
+            padding: '8px 10px',
+            borderRadius: 8,
+            border: `1px solid ${isAppleDark ? 'rgba(255, 159, 10, 0.3)' : 'rgba(255, 149, 0, 0.28)'}`,
+            background: isAppleDark ? 'rgba(255, 159, 10, 0.1)' : 'rgba(255, 149, 0, 0.08)',
+            fontSize: 11.5,
+            color: theme.text,
+            lineHeight: 1.4,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6
+          }}>
+            <span>{bridgeNotice}</span>
+            {canDirectLan && (
+              <div>
+                <button
+                  type="button"
+                  disabled={isChecking}
+                  onClick={handleDirectLanCheck}
+                  className="device-live-btn"
+                  style={{
+                    minHeight: 30,
+                    padding: '0 10px',
+                    borderRadius: 7,
+                    border: `1px solid ${theme.border}`,
+                    background: theme.buttonSecondaryBg,
+                    color: theme.text,
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    cursor: isChecking ? 'wait' : 'pointer',
+                    opacity: isChecking ? 0.7 : 1
+                  }}
+                >
+                  Direct LAN
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
