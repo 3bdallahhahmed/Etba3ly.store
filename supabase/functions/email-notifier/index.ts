@@ -5,6 +5,308 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 };
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getColorHex(colorName = ''): string {
+  const c = String(colorName || '').toLowerCase().trim();
+  if (c.startsWith('#')) return c;
+  if (c.includes('white') || c.includes('marble')) return '#F8FAFC';
+  if (c.includes('black') || c.includes('carbon') || c.includes('obsidian')) return '#1E232A';
+  if (c.includes('orange') || c.includes('mclaren')) return '#FF8000';
+  if (c.includes('silver') || c.includes('grey') || c.includes('gray') || c.includes('titanium')) return '#94A3B8';
+  if (c.includes('red') || c.includes('crimson')) return '#EF4444';
+  if (c.includes('blue') || c.includes('sky') || c.includes('cobalt')) return '#3B82F6';
+  if (c.includes('green') || c.includes('emerald')) return '#10B981';
+  if (c.includes('yellow') || c.includes('gold')) return '#EAB308';
+  if (c.includes('purple') || c.includes('violet')) return '#8B5CF6';
+  if (c.includes('pink')) return '#EC4899';
+  if (c.includes('brown') || c.includes('wood')) return '#78350F';
+  return '#64748B';
+}
+
+interface ParsedOrderMeta {
+  parts: Array<{ name: string; quantity: number; weightText: string }>;
+  totalPieces: number;
+  qualityLabel: string;
+  fulfillmentLabel: string;
+  printerName: string;
+  printHoursText: string;
+  depositAmount: number | null;
+  remainingAmount: number | null;
+  cleanNotes: string;
+}
+
+function parseOrderMetadata(record: Record<string, unknown>, weightNum: number, totalNum: number | null): ParsedOrderMeta {
+  const rawNotes = String(record.notes || '');
+  const extractTag = (regex: RegExp) => {
+    const m = rawNotes.match(regex);
+    return m ? m[1].trim() : '';
+  };
+
+  const tier = (extractTag(/\[(?:QUALITY|PROFILE|TIER):([^\]]+)\]/i) || 'standard').toLowerCase();
+  const layer = extractTag(/\[LAYER:([^\]]+)\]/i);
+  const infill = extractTag(/\[INFILL:([^\]]+)\]/i);
+  let qualityLabel = 'Standard';
+  if (tier === 'economy') qualityLabel = 'Fast';
+  else if (tier === 'professional') qualityLabel = 'Fine';
+  else if (tier === 'custom') qualityLabel = `Custom (${layer || '0.20mm'}, ${infill || '20%'})`;
+  else if (layer || infill) qualityLabel = `Standard (${layer || '0.20mm'})`;
+
+  const deliveryRaw = String(record.delivery_mode || extractTag(/\[DELIVERY:([^\]]+)\]/i) || 'pickup').toLowerCase();
+  const fulfillmentLabel = deliveryRaw.includes('deliver') || deliveryRaw.includes('ship') ? 'Campus Delivery' : 'Campus Pickup';
+
+  const printerName = extractTag(/\[PRINTER:([^\]]+)\]/i);
+  const hoursRaw = parseFloat(extractTag(/\[HOURS:([^\]]+)\]/i));
+  const printHoursText = !isNaN(hoursRaw) && hoursRaw > 0
+    ? (hoursRaw >= 1 ? `${hoursRaw.toFixed(1)}h` : `${Math.max(1, Math.round(hoursRaw * 60))}m`)
+    : '';
+
+  const qtyRaw = parseInt(extractTag(/\[QTY:([^\]]+)\]/i), 10);
+  const partsRaw = extractTag(/\[PARTS:([^\]]+)\]/i);
+  const parts: Array<{ name: string; quantity: number; weightText: string }> = [];
+
+  if (partsRaw) {
+    for (const chunk of partsRaw.split('|')) {
+      const trimmed = chunk.trim();
+      if (!trimmed) continue;
+      const m = trimmed.match(/^(.*?)\s+x(\d+)(?:\s+\(([^)]+)\))?$/i);
+      if (m) {
+        parts.push({
+          name: m[1].trim(),
+          quantity: parseInt(m[2], 10) || 1,
+          weightText: m[3] ? `${m[3].trim()} subtotal` : 'Size verified by workshop'
+        });
+      } else {
+        parts.push({ name: trimmed, quantity: 1, weightText: 'Size verified by workshop' });
+      }
+    }
+  }
+
+  if (parts.length === 0) {
+    const qty = !isNaN(qtyRaw) && qtyRaw > 0 ? qtyRaw : 1;
+    parts.push({
+      name: String(record.ordername || 'Custom 3D Print Part'),
+      quantity: qty,
+      weightText: weightNum > 0 ? `${weightNum.toFixed(1)} g total` : 'Confirmed on review'
+    });
+  }
+
+  const totalPieces = !isNaN(qtyRaw) && qtyRaw > 0
+    ? qtyRaw
+    : parts.reduce((sum, p) => sum + (p.quantity || 1), 0);
+
+  const depositTag = parseFloat(extractTag(/\[DEPOSIT:([^\]]+)\]/i));
+  const balanceTag = parseFloat(extractTag(/\[BALANCE:([^\]]+)\]/i));
+  const depositAmount = !isNaN(depositTag) && depositTag > 0
+    ? depositTag
+    : (totalNum !== null && totalNum > 0 ? Math.ceil(totalNum * 0.5) : null);
+  const remainingAmount = !isNaN(balanceTag) && balanceTag >= 0 && depositAmount !== null
+    ? balanceTag
+    : (totalNum !== null && depositAmount !== null ? Math.max(0, totalNum - depositAmount) : null);
+
+  const cleanNotes = rawNotes
+    .replace(/\[(?:PARTS|QTY|PROFILE|TIER|QUALITY|LAYER|INFILL|SUPPORTS|MODEL_G|SUPPORT_G|TOTAL_G|DIM|DELIVERY|DEPOSIT|BALANCE|HOURS|REF|PRINTER|PAYMENT):[^\]]*\]/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return {
+    parts,
+    totalPieces,
+    qualityLabel,
+    fulfillmentLabel,
+    printerName,
+    printHoursText,
+    depositAmount,
+    remainingAmount,
+    cleanNotes
+  };
+}
+
+interface StateTheme {
+  key: 'queued' | 'approved' | 'printing' | 'completed' | 'cancelled' | 'other';
+  badge: string;
+  accentColor: string;
+  accentLight: string;
+  bannerBg: string;
+  bannerBorder: string;
+  pillTextColor: string;
+  subject: string;
+  subtitle: string;
+  title: string;
+  description: string;
+  ctaLabel: string;
+  stepIndex: number;
+  isCancelled: boolean;
+}
+
+function getStateTheme(
+  type: string,
+  rawStatus: string,
+  trackCode: string,
+  printerName: string
+): StateTheme {
+  const s = (rawStatus || 'queued').toLowerCase().trim();
+
+  if (type === 'TEST') {
+    return {
+      key: 'queued',
+      badge: 'QUEUED (TEST)',
+      accentColor: '#FF8000',
+      accentLight: '#FFB347',
+      bannerBg: '#26180B',
+      bannerBorder: '#FF8000',
+      pillTextColor: '#FFFFFF',
+      subject: `[Diagnostic Test] Order Summary #${trackCode} | Etba3ly`,
+      subtitle: 'SYSTEM DIAGNOSTIC VERIFIED',
+      title: 'Resend & Review Template Active',
+      description: 'This diagnostic email confirms your transactional email pipeline is active and mirrors the exact Review Page design and state notifications sent to customers.',
+      ctaLabel: 'Track Live Order',
+      stepIndex: 0,
+      isCancelled: false
+    };
+  }
+
+  if (s === 'approved') {
+    return {
+      key: 'approved',
+      badge: 'APPROVED',
+      accentColor: '#06B6D4',
+      accentLight: '#22D3EE',
+      bannerBg: '#0E242B',
+      bannerBorder: '#06B6D4',
+      pillTextColor: '#041317',
+      subject: `Order Approved: #${trackCode} Confirmed for Printing | Etba3ly`,
+      subtitle: 'WORKSHOP REVIEW COMPLETE - CONFIRMED',
+      title: 'Order Approved for Production',
+      description: 'Great news! Our workshop team has reviewed your 3D model, verified the slicing parameters and final quote, and approved your order. It is now locked in for the next available Elegoo Centauri Carbon build slot.',
+      ctaLabel: 'Track Approved Order',
+      stepIndex: 1,
+      isCancelled: false
+    };
+  }
+
+  if (s === 'printing') {
+    const printerSuffix = printerName ? ` (${printerName.toUpperCase()})` : '';
+    return {
+      key: 'printing',
+      badge: 'PRINTING',
+      accentColor: '#3B82F6',
+      accentLight: '#60A5FA',
+      bannerBg: '#101D35',
+      bannerBorder: '#3B82F6',
+      pillTextColor: '#FFFFFF',
+      subject: `Now Printing: Order #${trackCode} | Etba3ly`,
+      subtitle: `ACTIVE ON CENTAURI CARBON${printerSuffix}`,
+      title: 'Printing In Progress',
+      description: 'Your 3D design is currently on the build plate! Bed leveling, extrusion flow, and layer bonding are calibrated for dimensional precision. We will notify you immediately once printing finishes and passes inspection.',
+      ctaLabel: 'Watch Live Progress',
+      stepIndex: 2,
+      isCancelled: false
+    };
+  }
+
+  if (s === 'done' || s === 'completed' || s === 'delivered') {
+    return {
+      key: 'completed',
+      badge: 'COMPLETED',
+      accentColor: '#34C759',
+      accentLight: '#4ADE80',
+      bannerBg: '#0E261A',
+      bannerBorder: '#34C759',
+      pillTextColor: '#051A0E',
+      subject: `Order Completed & Ready for Pickup: #${trackCode} | Etba3ly`,
+      subtitle: 'INSPECTED & PACKAGED - READY FOR COLLECTION',
+      title: 'Print Completed & Ready',
+      description: 'Your 3D print has completed manufacturing, supports have been removed, and the part passed post-print quality control. Your order is ready for pickup at the E-JUST Dormitory Hub — please bring your tracking code.',
+      ctaLabel: 'View Pickup Details',
+      stepIndex: 3,
+      isCancelled: false
+    };
+  }
+
+  if (s === 'cancelled' || s === 'canceled') {
+    return {
+      key: 'cancelled',
+      badge: 'CANCELLED',
+      accentColor: '#EF4444',
+      accentLight: '#F87171',
+      bannerBg: '#2B1216',
+      bannerBorder: '#EF4444',
+      pillTextColor: '#FFFFFF',
+      subject: `Order Cancelled: #${trackCode} | Etba3ly`,
+      subtitle: 'ORDER CLOSED - REMOVED FROM QUEUE',
+      title: 'Order Cancelled',
+      description: 'This 3D print order has been cancelled and removed from the production queue. No print job is active and no payment is due. If you need to modify your model file or place a revised order, reply to this email or message us on WhatsApp.',
+      ctaLabel: 'View Order Record',
+      stepIndex: -1,
+      isCancelled: true
+    };
+  }
+
+  if (type === 'INSERT') {
+    return {
+      key: 'queued',
+      badge: 'QUEUED',
+      accentColor: '#FF8000',
+      accentLight: '#FFB347',
+      bannerBg: '#26180B',
+      bannerBorder: '#FF8000',
+      pillTextColor: '#FFFFFF',
+      subject: `Order Confirmed - In Queue #${trackCode} | Etba3ly`,
+      subtitle: 'SUBMITTED FOR WORKSHOP REVIEW',
+      title: 'Order Received & Queued',
+      description: 'Thank you for manufacturing with Etba3ly! We have logged your 3D model and print specifications in our review queue. You will receive an approval email once our team confirms your print slot.',
+      ctaLabel: 'Track Live Order',
+      stepIndex: 0,
+      isCancelled: false
+    };
+  }
+
+  if (s === 'queued') {
+    return {
+      key: 'queued',
+      badge: 'QUEUED',
+      accentColor: '#FF8000',
+      accentLight: '#FFB347',
+      bannerBg: '#26180B',
+      bannerBorder: '#FF8000',
+      pillTextColor: '#FFFFFF',
+      subject: `Order Status: Queued #${trackCode} | Etba3ly`,
+      subtitle: 'IN WORKSHOP REVIEW QUEUE',
+      title: 'Order Placed in Queue',
+      description: 'Your order is currently in our scheduling queue and awaiting workshop approval for the next available build plate slot.',
+      ctaLabel: 'Track Live Order',
+      stepIndex: 0,
+      isCancelled: false
+    };
+  }
+
+  const pretty = (s || 'Updated').toUpperCase();
+  return {
+    key: 'other',
+    badge: pretty,
+    accentColor: '#FF8000',
+    accentLight: '#FFB347',
+    bannerBg: '#26180B',
+    bannerBorder: '#FF8000',
+    pillTextColor: '#FFFFFF',
+    subject: `Order Status Update: ${pretty} #${trackCode} | Etba3ly`,
+    subtitle: `ORDER #${trackCode} STATUS CHANGE`,
+    title: `Order Status: ${pretty}`,
+    description: `The manufacturing status for your order has been updated to ${pretty}.`,
+    ctaLabel: 'Track Live Order',
+    stepIndex: 0,
+    isCancelled: false
+  };
+}
+
 Deno.serve(async (req) => {
   // Handle CORS preflight
   if (req.method === 'OPTIONS') {
@@ -211,58 +513,14 @@ Deno.serve(async (req) => {
     const trackCode = record.tracking_code || (record.id ? String(record.id) : "N/A");
     const trackUrl = `${siteUrl}/#track?id=${encodeURIComponent(trackCode)}`;
 
-    let subject = "";
-    let statusTitle = "";
-    let statusSubtitle = "";
-    let statusDescription = "";
-    let isInvoice = false;
     const currentStatus = (record.status || "queued").toLowerCase().trim();
 
-    if (type === 'TEST') {
-      isInvoice = true;
-      subject = `[Diagnostic Test] Official Order Invoice #${trackCode} | Etba3ly`;
-      statusTitle = "System Diagnostic Verified";
-      statusSubtitle = "Resend API & Edge Function Integration Active";
-      statusDescription = "This automated test verifies that your Resend transactional email pipeline and Supabase Edge Functions are running at peak performance. Customer order confirmation emails and official PDF-ready invoices will mirror this exact format.";
-    } else if (type === 'INSERT') {
-      isInvoice = true;
-      subject = `Order Confirmed - Invoice #${trackCode} | Etba3ly 3D Printing`;
-      statusTitle = "Order Received & Queued";
-      statusSubtitle = "Your 3D design has entered the production queue";
-      statusDescription = "Thank you for manufacturing with Etba3ly! We have logged your order, verified the design specifications, and queued it for slicing and production. Your official invoice and live tracking details are provided below.";
-    } else if (type === 'UPDATE') {
-      const oldStatus = old_record ? old_record.status : null;
-      const newStatus = record.status;
-
-      // Avoid duplicate emails if status hasn't changed
-      if (oldStatus && oldStatus === newStatus) {
+    if (type === 'UPDATE') {
+      const oldStatus = old_record?.status ? String(old_record.status).toLowerCase().trim() : null;
+      if (oldStatus && oldStatus === currentStatus) {
         return new Response(JSON.stringify({ message: 'Status did not change' }), { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
       }
-
-      if (newStatus === 'printing') {
-        subject = `Manufacturing Active: Order #${trackCode} is Printing | Etba3ly`;
-        statusTitle = "Production In Progress";
-        statusSubtitle = "Centurai CC1 3D Printer is manufacturing your part";
-        statusDescription = "Your design is currently on the build plate! Our operators have calibrated bed leveling, extrusion flow, and layer bonding to guarantee maximum structural integrity and precision finish.";
-      } else if (newStatus === 'done') {
-        isInvoice = true;
-        subject = `Order Complete: Ready for Pickup! #${trackCode} | Etba3ly`;
-        statusTitle = "Completed & Inspected";
-        statusSubtitle = "Your print is ready for collection at the campus hub";
-        statusDescription = "Great news! Your 3D print has completed manufacturing, passed post-print dimensional quality control, and is packaged for pickup. Please bring your tracking code or order invoice upon collection.";
-      } else if (newStatus === 'queued') {
-        subject = `Status Update: Order #${trackCode} Queued | Etba3ly`;
-        statusTitle = "Order in Queue";
-        statusSubtitle = "Scheduled for next available build slot";
-        statusDescription = "Your order is prepared in our scheduling buffer and will start printing as soon as the designated machine completes its current job.";
-      } else {
-        const prettyStatus = (newStatus || 'Updated').toUpperCase();
-        subject = `Order Status Update: ${prettyStatus} #${trackCode} | Etba3ly`;
-        statusTitle = `Order Status: ${prettyStatus}`;
-        statusSubtitle = `Latest progress on job #${trackCode}`;
-        statusDescription = `The manufacturing status for your order has been updated to ${newStatus}.`;
-      }
-    } else {
+    } else if (type !== 'TEST' && type !== 'INSERT') {
       return new Response(JSON.stringify({ message: `Ignored event type: ${type}` }), { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
     }
 
@@ -277,33 +535,28 @@ Deno.serve(async (req) => {
 
     // Price and weight calculations
     const weightNum = parseFloat(record.weightgrams) || 0;
-    const weightGrams = weightNum > 0 ? `${weightNum.toFixed(1)} g` : 'Slicing upon review';
-    const rateNum = parseFloat(record.pricepergram) || 3;
+    const weightGrams = weightNum > 0 ? `${weightNum.toFixed(1)} g` : 'Confirmed on review';
+    const rateNum = parseFloat(record.pricepergram) || 3.5;
     const pricePerGram = `${rateNum.toFixed(2)} EGP/g`;
     const totalNum = record.totalprice !== undefined && record.totalprice !== null && !isNaN(Number(record.totalprice))
       ? Number(record.totalprice)
-      : (weightNum > 0 ? (weightNum * rateNum) : null);
-    const totalPrice = totalNum !== null ? `${totalNum.toFixed(2)} EGP` : 'Calculated upon review';
+      : (weightNum > 0 ? Math.ceil(weightNum * rateNum) : null);
+    const totalPrice = totalNum !== null ? `${totalNum.toFixed(2)} EGP` : 'Confirmed After Review';
 
-    const orderDate = record.createdat 
+    const orderDate = record.createdat
       ? new Date(record.createdat).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
       : new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 
-    // Step state helper
-    const isStepQueued = true;
-    const isStepPrinting = currentStatus === 'printing' || currentStatus === 'done';
-    const isStepDone = currentStatus === 'done';
-
-    // Status theme colors (light theme)
-    const statusColor = currentStatus === 'done' ? '#10B981' : currentStatus === 'printing' ? '#3B82F6' : '#FF8000';
-    const statusBg = currentStatus === 'done' ? 'rgba(16, 185, 129, 0.08)' : currentStatus === 'printing' ? 'rgba(59, 130, 246, 0.08)' : 'rgba(255, 128, 0, 0.08)';
-    const statusBorder = currentStatus === 'done' ? 'rgba(16, 185, 129, 0.25)' : currentStatus === 'printing' ? 'rgba(59, 130, 246, 0.25)' : 'rgba(255, 128, 0, 0.25)';
+    const meta = parseOrderMetadata(record, weightNum, totalNum);
+    const state = getStateTheme(type, currentStatus, trackCode, meta.printerName);
+    const subject = state.subject;
+    const colorHex = getColorHex(record.color);
 
     // Model files or link extraction
     const rawFiles = record.fileurl ? String(record.fileurl).split(',').map(s => s.trim()).filter(Boolean) : [];
     const fileEntries = rawFiles.map((url, i) => {
-      const isStorage = url.includes('/storage/v1/object/public/stl-files/') || url.match(/\.(stl|zip|rar)($|\?)/i);
-      let label = isStorage ? `Download 3D CAD File ${rawFiles.length > 1 ? `#${i + 1}` : ''}` : `Open External Model Link ${rawFiles.length > 1 ? `#${i + 1}` : ''}`;
+      const isStorage = url.includes('/storage/v1/object/public/stl-files/') || url.match(/\.(stl|zip|rar|3mf|obj)($|\?)/i);
+      let label = isStorage ? `3D CAD File ${rawFiles.length > 1 ? `#${i + 1}` : ''}`.trim() : `External Model Link ${rawFiles.length > 1 ? `#${i + 1}` : ''}`.trim();
       let platform = 'CAD File';
       if (!isStorage) {
         if (url.includes('printables.com')) platform = 'Printables';
@@ -312,12 +565,101 @@ Deno.serve(async (req) => {
         else if (url.includes('drive.google.com')) platform = 'Google Drive';
         else if (url.includes('dropbox.com')) platform = 'Dropbox';
         else if (url.includes('onedrive.live.com') || url.includes('1drv.ms')) platform = 'OneDrive';
-        else platform = 'Web Reference';
+        else platform = 'Web Link';
       }
       return { url, isStorage, label, platform };
     });
 
-    const logoDataUri = 'data:image/png;base64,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';
+    const partsRowsHtml = meta.parts.map((part) => `
+      <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #1E222E; border: 1px solid #2C3140; border-radius: 10px; margin-bottom: 8px;">
+        <tr>
+          <td style="padding: 11px 12px;">
+            <table width="100%" border="0" cellspacing="0" cellpadding="0">
+              <tr>
+                <td width="40" style="vertical-align: middle;">
+                  <div style="width: 36px; height: 36px; line-height: 36px; text-align: center; background-color: #252A38; border: 1px solid #353B4D; border-radius: 8px; color: #FF8000; font-size: 11px; font-weight: 800; font-family: 'SF Mono', ui-monospace, Menlo, Consolas, monospace;">
+                    3D
+                  </div>
+                </td>
+                <td style="padding: 0 10px; vertical-align: middle;">
+                  <div style="font-size: 13.5px; font-weight: 700; color: #F0F0F5; line-height: 1.3;">
+                    ${escapeHtml(part.name)}
+                  </div>
+                  <div style="font-size: 12px; color: #AEAEB2; margin-top: 2px;">
+                    ${escapeHtml(part.weightText)}
+                  </div>
+                </td>
+                <td width="46" align="right" style="vertical-align: middle;">
+                  <span style="display: inline-block; padding: 4px 10px; border-radius: 8px; background-color: #2B303E; border: 1px solid #3C4254; color: #F0F0F5; font-size: 12.5px; font-weight: 800;">
+                    &times;${part.quantity}
+                  </span>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+    `).join('');
+
+    const stepperSteps = [
+      { label: 'Queued', activeColor: '#FF8000' },
+      { label: 'Approved', activeColor: '#06B6D4' },
+      { label: 'Printing', activeColor: '#3B82F6' },
+      { label: 'Completed', activeColor: '#34C759' }
+    ];
+
+    const stepperHtml = state.isCancelled
+      ? `
+        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #261418; border: 1px solid #EF4444; border-radius: 10px;">
+          <tr>
+            <td style="padding: 12px 16px; text-align: center;">
+              <span style="display: inline-block; padding: 3px 10px; border-radius: 6px; background-color: #EF4444; color: #FFFFFF; font-size: 10px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; vertical-align: middle;">
+                CANCELLED
+              </span>
+              <span style="font-size: 12.5px; font-weight: 700; color: #FCA5A5; margin-left: 8px; vertical-align: middle;">
+                Production Stopped &bull; Removed From Queue
+              </span>
+            </td>
+          </tr>
+        </table>
+      `
+      : `
+        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #1E222E; border: 1px solid #2C3140; border-radius: 12px;">
+          <tr>
+            <td style="padding: 14px 10px;">
+              <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                <tr>
+                  ${stepperSteps.map((st, idx) => {
+                    const isCompleted = state.key === 'completed' || idx < state.stepIndex;
+                    const isCurrent = state.key !== 'completed' && idx === state.stepIndex;
+                    const circleBg = isCurrent ? state.accentColor : isCompleted ? '#34C759' : '#161922';
+                    const circleBorder = isCurrent ? `2px solid ${state.accentLight}` : isCompleted ? '1.5px solid #34C759' : '1.5px solid #3C4254';
+                    const circleText = isCurrent ? state.pillTextColor : isCompleted ? '#051A0E' : '#6E6E73';
+                    const labelColor = isCurrent ? state.accentLight : isCompleted ? '#F0F0F5' : '#6E6E73';
+                    const labelWeight = isCurrent ? '800' : isCompleted ? '700' : '500';
+                    const lineColor = idx <= state.stepIndex ? (state.key === 'completed' ? '#34C759' : state.accentColor) : '#2E3446';
+
+                    const connectorCell = idx > 0
+                      ? `<td width="6%" align="center" style="vertical-align: top; padding-top: 12px;"><div style="height: 2px; background-color: ${lineColor};"></div></td>`
+                      : '';
+
+                    return `${connectorCell}
+                      <td width="20%" align="center" style="vertical-align: top;">
+                        <div style="width: 24px; height: 24px; line-height: 22px; border-radius: 50%; background-color: ${circleBg}; border: ${circleBorder}; color: ${circleText}; font-size: 11px; font-weight: 800; margin: 0 auto 5px; text-align: center;">
+                          ${idx + 1}
+                        </div>
+                        <div class="stepper-label" style="font-size: 11px; font-weight: ${labelWeight}; color: ${labelColor}; letter-spacing: 0.01em;">
+                          ${st.label}
+                        </div>
+                        ${isCurrent ? `<div style="font-size: 9px; font-weight: 800; color: ${state.accentLight}; text-transform: uppercase; letter-spacing: 0.06em; margin-top: 2px;">CURRENT</div>` : ''}
+                      </td>`;
+                  }).join('')}
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      `;
 
     const htmlContent = `
 <!DOCTYPE html>
@@ -326,64 +668,209 @@ Deno.serve(async (req) => {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="X-UA-Compatible" content="IE=edge">
-  <title>${subject}</title>
+  <title>${escapeHtml(subject)}</title>
   <style type="text/css">
     body, table, td, a { -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }
     table, td { mso-table-lspace: 0pt; mso-table-rspace: 0pt; }
     img { -ms-interpolation-mode: bicubic; border: 0; outline: none; text-decoration: none; }
-    body { margin: 0; padding: 0; width: 100% !important; background-color: #FFFFFF; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1D1D1F; }
+    body { margin: 0; padding: 0; width: 100% !important; background-color: #0A0A0F; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #F0F0F5; }
     a { color: #FF8000; text-decoration: none; }
     @media only screen and (max-width: 620px) {
-      .container-table { width: 100% !important; border-radius: 0 !important; }
-      .content-padding { padding-left: 20px !important; padding-right: 20px !important; }
+      .container-table { width: 100% !important; border-radius: 12px !important; }
+      .content-padding { padding-left: 16px !important; padding-right: 16px !important; }
       .stack-column { display: block !important; width: 100% !important; max-width: 100% !important; padding-left: 0 !important; padding-right: 0 !important; }
-      .mobile-center { text-align: center !important; }
+      .stack-spacer { height: 12px !important; display: block !important; width: 100% !important; }
       .stepper-label { font-size: 10px !important; }
     }
   </style>
 </head>
-<body style="margin: 0; padding: 0; background-color: #FFFFFF; color: #1D1D1F; -webkit-font-smoothing: antialiased;">
-  <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #FFFFFF; padding: 32px 12px;">
+<body style="margin: 0; padding: 0; background-color: #0A0A0F; color: #F0F0F5; -webkit-font-smoothing: antialiased;">
+  <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #0A0A0F; padding: 28px 12px;">
     <tr>
       <td align="center">
-        <!-- Main Card Container -->
-        <table class="container-table" width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 600px; width: 100%; background-color: #F5F5F7; border-radius: 16px; overflow: hidden;">
-          
-          <!-- Top Accent Bar -->
+        <!-- Main Review-Style Glass Card -->
+        <table class="container-table" width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 640px; width: 100%; background-color: #161922; border: 1px solid #2A2F3D; border-radius: 16px; overflow: hidden; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);">
+
+          <!-- Top State Color Bar -->
           <tr>
-            <td style="height: 3px; background-color: #FF8000; line-height: 3px; font-size: 3px;">&nbsp;</td>
+            <td style="height: 5px; background-color: ${state.accentColor}; line-height: 5px; font-size: 5px;">&nbsp;</td>
           </tr>
 
-          <!-- Header: Logo + Invoice Meta -->
+          <!-- Header: Brand + Order Meta -->
           <tr>
-            <td class="content-padding" style="padding: 32px 40px 24px; background-color: #FFFFFF;">
+            <td class="content-padding" style="padding: 20px 24px 16px; background-color: #161922;">
               <table width="100%" border="0" cellspacing="0" cellpadding="0">
                 <tr>
-                  <td align="center" style="padding-bottom: 20px;">
-                    <img src="${logoDataUri}" alt="Etba3ly" width="160" style="display: block; width: 160px; height: auto;" />
+                  <td align="left" style="vertical-align: middle;">
+                    <div style="font-size: 19px; font-weight: 900; letter-spacing: -0.02em; color: #F0F0F5;">
+                      ETBA3LY<span style="color: #FF8000;">.STORE</span>
+                    </div>
+                    <div style="font-size: 11px; font-weight: 600; color: #AEAEB2; margin-top: 2px;">
+                      Centurai Print OS &middot; E-JUST Campus Hub
+                    </div>
+                  </td>
+                  <td align="right" style="vertical-align: middle;">
+                    <div style="font-size: 12.5px; color: #AEAEB2;">
+                      Order <strong style="color: #F0F0F5; font-family: 'SF Mono', ui-monospace, Menlo, Consolas, monospace;">#${escapeHtml(trackCode)}</strong>
+                    </div>
+                    <div style="font-size: 11.5px; color: #7E828E; margin-top: 2px;">
+                      ${escapeHtml(orderDate)}
+                    </div>
                   </td>
                 </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- VERY NOTICEABLE STATE HERO BANNER -->
+          <tr>
+            <td class="content-padding" style="padding: 0 24px 16px; background-color: #161922;">
+              <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: ${state.bannerBg}; border: 2px solid ${state.bannerBorder}; border-radius: 12px;">
                 <tr>
-                  <td style="height: 1px; background-color: #D2D2D7; line-height: 1px; font-size: 1px;">&nbsp;</td>
-                </tr>
-                <tr>
-                  <td style="padding-top: 16px;">
-                    <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                  <td style="padding: 18px 20px;">
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-bottom: 12px;">
                       <tr>
                         <td align="left" style="vertical-align: middle;">
-                          <div style="display: inline-block; padding: 4px 14px; background: ${statusBg}; border: 1px solid ${statusBorder}; border-radius: 20px; font-size: 11px; font-weight: 600; color: ${statusColor}; text-transform: uppercase; letter-spacing: 0.06em;">
-                            ${currentStatus === 'done' ? 'Complete' : currentStatus === 'printing' ? 'Printing' : 'Queued'}
-                          </div>
+                          <span style="display: inline-block; padding: 6px 14px; border-radius: 8px; background-color: ${state.accentColor}; color: ${state.pillTextColor}; font-size: 12px; font-weight: 900; text-transform: uppercase; letter-spacing: 0.08em;">
+                            STATE: ${escapeHtml(state.badge)}
+                          </span>
                         </td>
                         <td align="right" style="vertical-align: middle;">
-                          <div style="font-size: 13px; color: #86868B;">
-                            Invoice <span style="font-weight: 600; color: #1D1D1F;">#${trackCode}</span>
-                          </div>
-                          <div style="font-size: 12px; color: #86868B; margin-top: 2px;">
-                            ${orderDate}
-                          </div>
+                          <span style="font-size: 11px; font-weight: 700; color: ${state.accentLight}; text-transform: uppercase; letter-spacing: 0.06em;">
+                            ${escapeHtml(state.subtitle)}
+                          </span>
                         </td>
                       </tr>
+                    </table>
+
+                    <div style="font-size: 23px; font-weight: 800; color: #FFFFFF; letter-spacing: -0.02em; line-height: 1.25; margin-bottom: 8px;">
+                      ${escapeHtml(state.title)}
+                    </div>
+                    <div style="font-size: 13.5px; line-height: 1.6; color: #CBD5E1;">
+                      ${escapeHtml(state.description)}
+                    </div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- 4-Stage State Stepper -->
+          <tr>
+            <td class="content-padding" style="padding: 0 24px 18px; background-color: #161922;">
+              ${stepperHtml}
+            </td>
+          </tr>
+
+          <!-- Parts & Quantities (Review Page Style) -->
+          <tr>
+            <td class="content-padding" style="padding: 0 24px 16px; background-color: #161922;">
+              <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-bottom: 10px;">
+                <tr>
+                  <td align="left" style="vertical-align: bottom;">
+                    <div style="font-size: 16px; font-weight: 800; color: #F0F0F5; letter-spacing: -0.01em;">
+                      Parts &amp; Quantities
+                    </div>
+                    <div style="font-size: 12px; color: #AEAEB2; margin-top: 2px;">
+                      ${meta.parts.length} item${meta.parts.length > 1 ? 's' : ''}, ${meta.totalPieces} total piece${meta.totalPieces > 1 ? 's' : ''}
+                    </div>
+                  </td>
+                  <td align="right" style="vertical-align: bottom;">
+                    <span style="display: inline-block; padding: 4px 10px; border-radius: 8px; background-color: #1E222E; border: 1px solid #2C3140; font-size: 11px; font-weight: 700; color: #AEAEB2; text-transform: uppercase; letter-spacing: 0.04em;">
+                      Order Review
+                    </span>
+                  </td>
+                </tr>
+              </table>
+
+              ${partsRowsHtml}
+
+              ${fileEntries.length > 0 ? `
+                <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #1E222E; border: 1px solid #2C3140; border-radius: 10px; margin-top: 4px;">
+                  <tr>
+                    <td style="padding: 10px 12px;">
+                      <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                        <tr>
+                          <td align="left" style="font-size: 12.5px; font-weight: 600; color: #AEAEB2; vertical-align: top; padding-right: 10px;" width="110">
+                            Model Link
+                          </td>
+                          <td align="right" style="font-size: 12.5px; font-weight: 600; vertical-align: top;">
+                            ${fileEntries.map(f => `
+                              <div style="margin-bottom: 2px;">
+                                <a href="${escapeHtml(f.url)}" target="_blank" rel="noreferrer" style="color: #FF8000; text-decoration: none; word-break: break-all;">
+                                  ${escapeHtml(f.platform)}: ${escapeHtml(f.label)}
+                                </a>
+                              </div>
+                            `).join('')}
+                          </td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+                </table>
+              ` : ''}
+            </td>
+          </tr>
+
+          <!-- Two-Column Print Settings & Contact Details (Review Page Style) -->
+          <tr>
+            <td class="content-padding" style="padding: 0 24px 16px; background-color: #161922;">
+              <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                <tr>
+                  <!-- Left Column: Print Settings -->
+                  <td class="stack-column" width="49%" valign="top" style="background-color: #1E222E; border: 1px solid #2C3140; border-radius: 12px; padding: 14px;">
+                    <div style="font-size: 13.5px; font-weight: 800; color: #F0F0F5; margin-bottom: 10px;">
+                      Print Settings
+                    </div>
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="font-size: 12.5px;">
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2;">Material</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5;">${escapeHtml(record.material || 'PLA')}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2;">Color</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5;">
+                          <span style="display: inline-block; width: 10px; height: 10px; border-radius: 50%; background-color: ${colorHex}; border: 1px solid rgba(255,255,255,0.4); vertical-align: middle; margin-right: 5px;"></span>
+                          <span style="vertical-align: middle;">${escapeHtml(record.color || 'Standard')}</span>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2;">Quality</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5;">${escapeHtml(meta.qualityLabel)}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2;">Fulfillment</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5;">${escapeHtml(meta.fulfillmentLabel)}</td>
+                      </tr>
+                    </table>
+                  </td>
+
+                  <td class="stack-spacer" width="2%" style="font-size: 0; line-height: 0;">&nbsp;</td>
+
+                  <!-- Right Column: Contact Details -->
+                  <td class="stack-column" width="49%" valign="top" style="background-color: #1E222E; border: 1px solid #2C3140; border-radius: 12px; padding: 14px;">
+                    <div style="font-size: 13.5px; font-weight: 800; color: #F0F0F5; margin-bottom: 10px;">
+                      Contact Details
+                    </div>
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="font-size: 12.5px;">
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2;">Name</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5;">${escapeHtml(record.name || 'Valued Client')}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2;">Phone</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5;">${escapeHtml(record.phone || 'On file')}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2;">Email</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5; word-break: break-all;">${escapeHtml(recipient)}</td>
+                      </tr>
+                      ${meta.cleanNotes ? `
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2; vertical-align: top;">Notes</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5;">${escapeHtml(meta.cleanNotes.slice(0, 90))}</td>
+                      </tr>
+                      ` : ''}
                     </table>
                   </td>
                 </tr>
@@ -391,48 +878,62 @@ Deno.serve(async (req) => {
             </td>
           </tr>
 
-          <!-- 3-Step Stepper (Apple style) -->
+          <!-- Invoice Summary Box (Review Page Style) -->
           <tr>
-            <td class="content-padding" style="padding: 24px 40px; background-color: #F5F5F7;">
-              <table width="100%" border="0" cellspacing="0" cellpadding="0">
+            <td class="content-padding" style="padding: 0 24px 18px; background-color: #161922;">
+              <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #1E222E; border: 1px solid #353B4D; border-radius: 12px;">
                 <tr>
-                  <!-- Step 1: Queued -->
-                  <td width="28%" align="center" style="vertical-align: top;">
-                    <div style="width: 24px; height: 24px; line-height: 24px; border-radius: 50%; background: ${isStepQueued ? '#FF8000' : '#FFFFFF'}; border: ${isStepQueued ? 'none' : '1.5px solid #D2D2D7'}; color: ${isStepQueued ? '#FFFFFF' : '#D2D2D7'}; font-size: 11px; font-weight: 700; margin: 0 auto 6px; text-align: center;">
-                      1
-                    </div>
-                    <div class="stepper-label" style="font-size: 11px; font-weight: ${isStepQueued ? '700' : '500'}; color: ${isStepQueued ? '#1D1D1F' : '#86868B'};">
-                      Queued
-                    </div>
-                  </td>
+                  <td style="padding: 16px;">
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="font-size: 13px;">
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2;">Combined Weight</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5;">${escapeHtml(weightGrams)}</td>
+                      </tr>
+                      ${meta.printHoursText ? `
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2;">Estimated Print Time</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5;">${escapeHtml(meta.printHoursText)}</td>
+                      </tr>
+                      ` : ''}
+                      <tr>
+                        <td style="padding: 4px 0; color: #AEAEB2;">Pricing Rate</td>
+                        <td align="right" style="padding: 4px 0; font-weight: 700; color: #F0F0F5;">${escapeHtml(pricePerGram)}</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 4px 0 10px; color: #AEAEB2;">Slicing Fee</td>
+                        <td align="right" style="padding: 4px 0 10px; font-weight: 700; color: #34C759;">Waived</td>
+                      </tr>
+                      <tr>
+                        <td colspan="2" style="border-top: 1px solid #2C3140; padding-top: 12px;">
+                          <table width="100%" border="0" cellspacing="0" cellpadding="0">
+                            <tr>
+                              <td style="font-size: 16px; font-weight: 800; color: #F0F0F5;">
+                                ${state.isCancelled ? 'Order Total' : state.key === 'queued' ? 'Estimated Total' : 'Confirmed Total'}
+                              </td>
+                              <td align="right" style="font-size: 20px; font-weight: 900; color: ${state.isCancelled ? '#F87171' : '#FF8000'};">
+                                ${state.isCancelled ? 'CANCELLED (0.00 EGP)' : escapeHtml(totalPrice)}
+                              </td>
+                            </tr>
+                          </table>
+                        </td>
+                      </tr>
+                    </table>
 
-                  <!-- Connector 1-2 -->
-                  <td width="11%" align="center" style="vertical-align: middle; padding-bottom: 18px;">
-                    <div style="height: 1px; background-color: ${isStepPrinting ? '#3B82F6' : '#D2D2D7'};"></div>
-                  </td>
+                    ${!state.isCancelled && meta.depositAmount !== null && meta.remainingAmount !== null ? `
+                    <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-top: 10px; background-color: #161922; border: 1px solid #2C3140; border-radius: 8px;">
+                      <tr>
+                        <td style="padding: 9px 12px; font-size: 12.5px; color: #AEAEB2;">
+                          50% Deposit: <strong style="color: #34C759;">${meta.depositAmount} EGP</strong>
+                        </td>
+                        <td align="right" style="padding: 9px 12px; font-size: 12.5px; color: #AEAEB2;">
+                          Upon Pickup: <strong style="color: #F0F0F5;">${meta.remainingAmount} EGP</strong>
+                        </td>
+                      </tr>
+                    </table>
+                    ` : ''}
 
-                  <!-- Step 2: Printing -->
-                  <td width="28%" align="center" style="vertical-align: top;">
-                    <div style="width: 24px; height: 24px; line-height: 24px; border-radius: 50%; background: ${isStepPrinting ? '#3B82F6' : '#FFFFFF'}; border: ${isStepPrinting ? 'none' : '1.5px solid #D2D2D7'}; color: ${isStepPrinting ? '#FFFFFF' : '#D2D2D7'}; font-size: 11px; font-weight: 700; margin: 0 auto 6px; text-align: center;">
-                      2
-                    </div>
-                    <div class="stepper-label" style="font-size: 11px; font-weight: ${isStepPrinting ? '700' : '500'}; color: ${isStepPrinting ? '#1D1D1F' : '#86868B'};">
-                      Printing
-                    </div>
-                  </td>
-
-                  <!-- Connector 2-3 -->
-                  <td width="11%" align="center" style="vertical-align: middle; padding-bottom: 18px;">
-                    <div style="height: 1px; background-color: ${isStepDone ? '#10B981' : '#D2D2D7'};"></div>
-                  </td>
-
-                  <!-- Step 3: Ready -->
-                  <td width="28%" align="center" style="vertical-align: top;">
-                    <div style="width: 24px; height: 24px; line-height: 24px; border-radius: 50%; background: ${isStepDone ? '#10B981' : '#FFFFFF'}; border: ${isStepDone ? 'none' : '1.5px solid #D2D2D7'}; color: ${isStepDone ? '#FFFFFF' : '#D2D2D7'}; font-size: 11px; font-weight: 700; margin: 0 auto 6px; text-align: center;">
-                      3
-                    </div>
-                    <div class="stepper-label" style="font-size: 11px; font-weight: ${isStepDone ? '700' : '500'}; color: ${isStepDone ? '#1D1D1F' : '#86868B'};">
-                      Ready
+                    <div style="font-size: 11.5px; color: #7E828E; margin-top: 10px; line-height: 1.5;">
+                      Calibrated for our 256 &times; 256 &times; 256 mm build plate. E-JUST Student Dormitory Hub.
                     </div>
                   </td>
                 </tr>
@@ -440,205 +941,46 @@ Deno.serve(async (req) => {
             </td>
           </tr>
 
-          <!-- Status Announcement Card -->
+          <!-- Tracking Box & CTA (Review / Confirmation Style) -->
           <tr>
-            <td class="content-padding" style="padding: 0 40px 24px; background-color: #FFFFFF;">
-              <table width="100%" border="0" cellspacing="0" cellpadding="0" style="padding: 24px 0;">
+            <td class="content-padding" style="padding: 4px 24px 24px; background-color: #161922; text-align: center;">
+              <table width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 340px; margin: 0 auto 16px; background-color: rgba(255, 128, 0, 0.08); border: 1.5px dashed rgba(255, 128, 0, 0.45); border-radius: 12px;">
                 <tr>
-                  <td>
-                    <div style="font-size: 10px; font-weight: 700; color: ${statusColor}; text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 8px;">
-                      ${statusSubtitle}
+                  <td style="padding: 12px 16px; text-align: center;">
+                    <div style="font-size: 10px; font-weight: 700; color: #AEAEB2; text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 4px;">
+                      Tracking Code
                     </div>
-                    <div style="font-size: 22px; font-weight: 700; color: #1D1D1F; letter-spacing: -0.02em; margin-bottom: 10px; line-height: 1.25;">
-                      ${statusTitle}
-                    </div>
-                    <div style="font-size: 14px; line-height: 1.65; color: #86868B;">
-                      ${statusDescription}
+                    <div style="font-size: 24px; font-weight: 900; font-family: 'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace; color: #FF8000; letter-spacing: 0.1em;">
+                      ${escapeHtml(trackCode)}
                     </div>
                   </td>
                 </tr>
               </table>
-            </td>
-          </tr>
 
-          <!-- Hairline Divider -->
-          <tr>
-            <td class="content-padding" style="padding: 0 40px; background-color: #FFFFFF;">
-              <div style="height: 1px; background-color: #D2D2D7;"></div>
-            </td>
-          </tr>
-
-          <!-- Merged Client + Production Info -->
-          <tr>
-            <td class="content-padding" style="padding: 24px 40px; background-color: #FFFFFF;">
-              <table width="100%" border="0" cellspacing="0" cellpadding="0">
-                <tr>
-                  <td style="padding-bottom: 10px;">
-                    <div style="font-size: 13px; color: #86868B; margin-bottom: 2px;">Client</div>
-                    <div style="font-size: 15px; font-weight: 600; color: #1D1D1F;">${record.name || 'Valued Client'}</div>
-                  </td>
-                </tr>
-                <tr>
-                  <td style="padding-bottom: 10px;">
-                    <div style="font-size: 13px; color: #86868B; margin-bottom: 2px;">Phone</div>
-                    <div style="font-size: 15px; color: #1D1D1F;">${record.phone || 'On file'}</div>
-                  </td>
-                </tr>
-                ${record.email ? `<tr>
-                  <td style="padding-bottom: 10px;">
-                    <div style="font-size: 13px; color: #86868B; margin-bottom: 2px;">Email</div>
-                    <div style="font-size: 15px; color: #1D1D1F;">${record.email}</div>
-                  </td>
-                </tr>` : ''}
-                <tr>
-                  <td style="padding-bottom: 10px;">
-                    <div style="font-size: 13px; color: #86868B; margin-bottom: 2px;">Material</div>
-                    <div style="font-size: 15px; color: #1D1D1F;">${record.material || 'PLA'}</div>
-                  </td>
-                </tr>
-                <tr>
-                  <td style="padding-bottom: 10px;">
-                    <div style="font-size: 13px; color: #86868B; margin-bottom: 2px;">Color</div>
-                    <div style="font-size: 15px; color: #1D1D1F;">${record.color || 'Standard'}</div>
-                  </td>
-                </tr>
-                <tr>
-                  <td style="padding-bottom: 10px;">
-                    <div style="font-size: 13px; color: #86868B; margin-bottom: 2px;">Tracking Code</div>
-                    <div style="font-size: 15px; font-weight: 600; font-family: 'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace; color: #FF8000;">${trackCode}</div>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <div style="font-size: 13px; color: #86868B; margin-bottom: 2px;">Collection Hub</div>
-                    <div style="font-size: 15px; color: #1D1D1F;">E-JUST Dormitory Hub</div>
-                  </td>
-                </tr>
-              </table>
-            </td>
-          </tr>
-
-          <!-- Hairline Divider -->
-          <tr>
-            <td class="content-padding" style="padding: 0 40px; background-color: #FFFFFF;">
-              <div style="height: 1px; background-color: #D2D2D7;"></div>
-            </td>
-          </tr>
-
-          <!-- Invoice Table -->
-          <tr>
-            <td class="content-padding" style="padding: 24px 40px; background-color: #FFFFFF;">
-              <table width="100%" border="0" cellspacing="0" cellpadding="0" style="border-collapse: collapse;">
-                <thead>
-                  <tr style="background-color: #F5F5F7;">
-                    <th align="left" style="padding: 10px 12px; font-size: 10px; font-weight: 600; color: #86868B; text-transform: uppercase; letter-spacing: 0.06em; border-bottom: 1px solid #D2D2D7;">Item</th>
-                    <th align="center" style="padding: 10px 8px; font-size: 10px; font-weight: 600; color: #86868B; text-transform: uppercase; letter-spacing: 0.06em; border-bottom: 1px solid #D2D2D7;">Weight</th>
-                    <th align="center" style="padding: 10px 8px; font-size: 10px; font-weight: 600; color: #86868B; text-transform: uppercase; letter-spacing: 0.06em; border-bottom: 1px solid #D2D2D7;">Rate</th>
-                    <th align="right" style="padding: 10px 12px; font-size: 10px; font-weight: 600; color: #86868B; text-transform: uppercase; letter-spacing: 0.06em; border-bottom: 1px solid #D2D2D7;">Amount</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td style="padding: 14px 12px; border-bottom: 1px solid #D2D2D7; vertical-align: top;">
-                      <div style="font-size: 14px; font-weight: 600; color: #1D1D1F; margin-bottom: 3px;">
-                        ${record.ordername || 'Custom 3D Print Part'}
-                      </div>
-                      <div style="font-size: 12px; color: #86868B; line-height: 1.4;">
-                        ${record.material || 'PLA'} - ${record.color || 'Standard'}
-                        ${record.notes ? `<br><span style="font-style: italic;">${String(record.notes).slice(0, 80)}</span>` : ''}
-                      </div>
-                    </td>
-                    <td align="center" style="padding: 14px 8px; border-bottom: 1px solid #D2D2D7; font-size: 13px; color: #1D1D1F; vertical-align: top;">
-                      ${weightGrams}
-                    </td>
-                    <td align="center" style="padding: 14px 8px; border-bottom: 1px solid #D2D2D7; font-size: 13px; color: #86868B; vertical-align: top;">
-                      ${pricePerGram}
-                    </td>
-                    <td align="right" style="padding: 14px 12px; border-bottom: 1px solid #D2D2D7; font-size: 14px; font-weight: 600; color: #1D1D1F; vertical-align: top;">
-                      ${totalPrice}
-                    </td>
-                  </tr>
-
-                  <!-- Slicing Fee Row -->
-                  <tr>
-                    <td colspan="3" align="right" style="padding: 10px 12px 4px; font-size: 13px; color: #86868B;">
-                      Slicing Fee
-                    </td>
-                    <td align="right" style="padding: 10px 12px 4px; font-size: 13px; font-weight: 600; color: #10B981;">
-                      Waived
-                    </td>
-                  </tr>
-
-                  <!-- Total Row -->
-                  <tr>
-                    <td colspan="3" align="right" style="padding: 12px 12px 4px; font-size: 14px; font-weight: 700; color: #1D1D1F;">
-                      Total
-                    </td>
-                    <td align="right" style="padding: 12px 12px 4px; font-size: 18px; font-weight: 700; color: #FF8000; font-family: 'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace;">
-                      ${totalPrice}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </td>
-          </tr>
-
-          ${fileEntries.length > 0 ? `
-          <!-- File Links -->
-          <tr>
-            <td class="content-padding" style="padding: 0 40px 20px; background-color: #FFFFFF;">
-              <div style="font-size: 13px; color: #86868B; margin-bottom: 8px;">Attached Files</div>
-              ${fileEntries.map(f => `
-                <div style="margin-bottom: 4px;">
-                  <a href="${f.url}" target="_blank" rel="noreferrer" style="font-size: 13px; color: #FF8000; text-decoration: none;">
-                    ${f.label} (${f.platform})
-                  </a>
-                </div>
-              `).join('')}
-            </td>
-          </tr>
-          ` : ''}
-
-          <!-- Hairline Divider -->
-          <tr>
-            <td class="content-padding" style="padding: 0 40px; background-color: #FFFFFF;">
-              <div style="height: 1px; background-color: #D2D2D7;"></div>
-            </td>
-          </tr>
-
-          <!-- Tracking CTA -->
-          <tr>
-            <td class="content-padding" style="padding: 32px 40px; background-color: #FFFFFF; text-align: center;">
-              <div style="font-size: 10px; font-weight: 600; color: #86868B; text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 10px;">
-                Your Tracking Code
-              </div>
-              <div style="font-size: 28px; font-weight: 700; font-family: 'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace; color: #FF8000; letter-spacing: 0.12em; margin-bottom: 20px;">
-                ${trackCode}
-              </div>
               <div>
-                <a href="${trackUrl}" target="_blank" rel="noreferrer" style="display: inline-block; background-color: #FF8000; color: #FFFFFF; text-decoration: none; padding: 14px 36px; border-radius: 8px; font-size: 15px; font-weight: 600; letter-spacing: 0.02em; box-shadow: 0 2px 8px rgba(255, 128, 0, 0.25);">
-                  Track Order
+                <a href="${escapeHtml(trackUrl)}" target="_blank" rel="noreferrer" style="display: inline-block; background-color: #FF8000; color: #FFFFFF; text-decoration: none; padding: 13px 32px; border-radius: 8px; font-size: 14px; font-weight: 700; letter-spacing: 0.02em;">
+                  ${escapeHtml(state.ctaLabel)}
                 </a>
               </div>
-              <div style="font-size: 12px; color: #86868B; margin-top: 14px;">
-                Use this code or button to check your order status anytime.
+              <div style="font-size: 12px; color: #7E828E; margin-top: 12px;">
+                Use your tracking code anytime to inspect live progress and pickup notices.
               </div>
             </td>
           </tr>
 
           <!-- Footer -->
           <tr>
-            <td class="content-padding" style="background-color: #F5F5F7; padding: 24px 40px; text-align: center;">
-              <div style="margin-bottom: 12px;">
-                <a href="https://wa.me/201026027552" target="_blank" rel="noreferrer" style="font-size: 12px; color: #FF8000; text-decoration: none;">WhatsApp</a>
-                <span style="color: #D2D2D7; margin: 0 8px;">|</span>
-                <a href="mailto:support@etba3ly.store" style="font-size: 12px; color: #FF8000; text-decoration: none;">Email Support</a>
+            <td class="content-padding" style="background-color: #12151D; border-top: 1px solid #2A2F3D; padding: 18px 24px; text-align: center;">
+              <div style="margin-bottom: 8px;">
+                <a href="https://wa.me/201026027552" target="_blank" rel="noreferrer" style="font-size: 12px; font-weight: 600; color: #FF8000; text-decoration: none;">WhatsApp Support</a>
+                <span style="color: #3C4254; margin: 0 8px;">|</span>
+                <a href="mailto:support@etba3ly.store" style="font-size: 12px; font-weight: 600; color: #FF8000; text-decoration: none;">Email Support</a>
               </div>
-              <div style="font-size: 12px; color: #86868B; margin-bottom: 4px;">
+              <div style="font-size: 11.5px; color: #AEAEB2; margin-bottom: 3px;">
                 Etba3ly 3D Printing | Powered by Centurai Print OS
               </div>
-              <div style="font-size: 11px; color: #86868B;">
-                Automated notification sent to ${recipient}
+              <div style="font-size: 11px; color: #7E828E;">
+                Automated status notification sent to ${escapeHtml(recipient)}
               </div>
             </td>
           </tr>
@@ -653,46 +995,46 @@ Deno.serve(async (req) => {
 
     // Plain text alternative for anti-spam deliverability
     const textContent = `
-ETBA3LY - 3D PRINTING
+ETBA3LY - 3D PRINTING (CENTURAI PRINT OS)
 ========================================
-
-${statusTitle.toUpperCase()}
-${statusSubtitle}
+STATE: ${state.badge}
+${state.title.toUpperCase()}
+${state.subtitle}
 
 Hello ${record.name || 'Customer'},
 
-${statusDescription}
+${state.description}
 
 ----------------------------------------
-ORDER DETAILS
+PARTS & QUANTITIES
 ----------------------------------------
-Invoice:          #${trackCode}
+${meta.parts.map(p => `- ${p.name} (x${p.quantity}) — ${p.weightText}`).join('\n')}
+
+----------------------------------------
+PRINT SETTINGS & CONTACT DETAILS
+----------------------------------------
+Order Code:       #${trackCode}
 Date:             ${orderDate}
-Status:           ${currentStatus.toUpperCase()}
-
-Client:           ${record.name || 'Valued Client'}
-Phone:            ${record.phone || 'On file'}
+State:            ${state.badge}
 Material:         ${record.material || 'PLA'}
 Color:            ${record.color || 'Standard'}
-Tracking Code:    ${trackCode}
-Collection Hub:   E-JUST Dormitory Hub
-
+Quality:          ${meta.qualityLabel}
+Fulfillment:      ${meta.fulfillmentLabel}
+Client:           ${record.name || 'Valued Client'}
+Phone:            ${record.phone || 'On file'}
+Email:            ${recipient}
+${meta.cleanNotes ? `Notes:            ${meta.cleanNotes}\n` : ''}
 ----------------------------------------
-INVOICE
+INVOICE SUMMARY
 ----------------------------------------
-${record.ordername || 'Custom 3D Print Part'}
-Weight: ${weightGrams}  |  Rate: ${pricePerGram}
-Slicing Fee: Waived
-
-TOTAL: ${totalPrice}
-----------------------------------------
+Combined Weight:  ${weightGrams}
+Pricing Rate:     ${pricePerGram}
+Slicing Fee:      Waived
+TOTAL:            ${state.isCancelled ? 'CANCELLED (0.00 EGP)' : totalPrice}
+${!state.isCancelled && meta.depositAmount !== null ? `50% Deposit:      ${meta.depositAmount} EGP\nUpon Pickup:      ${meta.remainingAmount} EGP\n` : ''}----------------------------------------
 
 Track your order:
 ${trackUrl}
-
-Collection & Payment:
-Pickup at E-JUST Student Dormitory Hub.
-Payment via Vodafone Cash or Cash on Collection.
 
 Need help?
 WhatsApp: https://wa.me/201026027552

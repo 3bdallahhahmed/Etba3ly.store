@@ -3157,6 +3157,7 @@ export default function App() {
         isTestingDiscord={isTestingDiscord}
         handleTestEmail={handleTestEmail}
         isTestingEmail={isTestingEmail}
+        triggerOrderEmail={triggerOrderEmail}
         materials={materialRates}
         setMaterials={setMaterialRates}
       />
