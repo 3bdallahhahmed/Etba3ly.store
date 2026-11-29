@@ -309,6 +309,7 @@ export default function AdminDashboard({
   isTestingDiscord = false,
   handleTestEmail = () => {},
   isTestingEmail = false,
+  triggerOrderEmail = null,
   materials: propMaterials,
   setMaterials: propSetMaterials
 }) {
@@ -672,12 +673,20 @@ export default function AdminDashboard({
   // Order Actions & Database Sync
   // ─────────────────────────────────────────────────────────────
   const handleUpdateStatus = async (orderId, newStatus) => {
+    const prevOrder = orders.find(o => o.id === orderId) || null;
     setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: newStatus } : o));
     setSelectedOrder(prev => (prev && prev.id === orderId ? { ...prev, status: newStatus } : prev));
     try {
       if (supabase) {
         const { error } = await supabase.from('orders').update({ status: newStatus }).eq('id', orderId);
         if (error) throw error;
+      }
+      if (triggerOrderEmail && prevOrder && prevOrder.status !== newStatus) {
+        const emailResult = await triggerOrderEmail('UPDATE', { ...prevOrder, status: newStatus }, prevOrder);
+        if (emailResult?.success && prevOrder.email) {
+          addToast(`Status updated: ${newStatus} (email notification sent)`, 'info');
+          return;
+        }
       }
       addToast(`Status updated: ${newStatus}`, 'info');
     } catch (err) {
@@ -1733,6 +1742,7 @@ export default function AdminDashboard({
                 >
                   <option value="all">All Statuses</option>
                   <option value="queued">Queued</option>
+                  <option value="approved">Approved</option>
                   <option value="printing">Printing</option>
                   <option value="done">Completed</option>
                   <option value="cancelled">Cancelled</option>
@@ -1812,6 +1822,7 @@ export default function AdminDashboard({
                     const qualityInfo = getOrderQuality(order);
 
                     let statusColor = theme.textSecondary;
+                    if (order.status === 'approved') statusColor = '#06b6d4';
                     if (order.status === 'printing') statusColor = theme.statusOrange;
                     if (order.status === 'done') statusColor = theme.statusGreen;
                     if (order.status === 'cancelled') statusColor = theme.statusRed;
@@ -1962,6 +1973,7 @@ export default function AdminDashboard({
                         const qualityInfo = getOrderQuality(order);
 
                         let statusColor = theme.textSecondary;
+                        if (order.status === 'approved') statusColor = '#06b6d4';
                         if (order.status === 'printing') statusColor = theme.statusOrange;
                         if (order.status === 'done') statusColor = theme.statusGreen;
                         if (order.status === 'cancelled') statusColor = theme.statusRed;
@@ -3195,7 +3207,7 @@ export default function AdminDashboard({
                       gap: 6
                     }}
                   >
-                    <Icons.Apple /> Preview Apple Email
+                    Preview Order Emails
                   </button>
                 </div>
               </div>
@@ -4307,13 +4319,84 @@ export default function AdminDashboard({
       )}
 
       {/* ───────────────────────────────────────────────────────────── */}
-      {/* 5. MODAL: APPLE EMAIL TEMPLATE PREVIEW */}
+      {/* 5. MODAL: REVIEW-STYLE ORDER EMAIL PREVIEW */}
       {/* ───────────────────────────────────────────────────────────── */}
-      {showEmailPreviewModal && (
+      {showEmailPreviewModal && (() => {
+        const previewThemes = {
+          queued: {
+            badge: 'QUEUED',
+            accentColor: '#FF8000',
+            accentLight: '#FFB347',
+            bannerBg: '#26180B',
+            pillText: '#FFFFFF',
+            subtitle: 'SUBMITTED FOR WORKSHOP REVIEW',
+            title: 'Order Received & Queued',
+            desc: 'Thank you for manufacturing with Etba3ly! We have logged your 3D model and print specifications in our review queue. You will receive an approval email once our team confirms your print slot.',
+            cta: 'Track Live Order',
+            stepIdx: 0,
+            isCancelled: false
+          },
+          approved: {
+            badge: 'APPROVED',
+            accentColor: '#06B6D4',
+            accentLight: '#22D3EE',
+            bannerBg: '#0E242B',
+            pillText: '#041317',
+            subtitle: 'WORKSHOP REVIEW COMPLETE - CONFIRMED',
+            title: 'Order Approved for Production',
+            desc: 'Great news! Our workshop team has reviewed your 3D model, verified the slicing parameters and final quote, and approved your order. It is now locked in for the next available Elegoo Centauri Carbon build slot.',
+            cta: 'Track Approved Order',
+            stepIdx: 1,
+            isCancelled: false
+          },
+          printing: {
+            badge: 'PRINTING',
+            accentColor: '#3B82F6',
+            accentLight: '#60A5FA',
+            bannerBg: '#101D35',
+            pillText: '#FFFFFF',
+            subtitle: 'ACTIVE ON CENTAURI CARBON (CC ABDALLA)',
+            title: 'Printing In Progress',
+            desc: 'Your 3D design is currently on the build plate! Bed leveling, extrusion flow, and layer bonding are calibrated for dimensional precision. We will notify you immediately once printing finishes and passes inspection.',
+            cta: 'Watch Live Progress',
+            stepIdx: 2,
+            isCancelled: false
+          },
+          done: {
+            badge: 'COMPLETED',
+            accentColor: '#34C759',
+            accentLight: '#4ADE80',
+            bannerBg: '#0E261A',
+            pillText: '#051A0E',
+            subtitle: 'INSPECTED & PACKAGED - READY FOR COLLECTION',
+            title: 'Print Completed & Ready',
+            desc: 'Your 3D print has completed manufacturing, supports have been removed, and the part passed post-print quality control. Your order is ready for pickup at the E-JUST Dormitory Hub — please bring your tracking code.',
+            cta: 'View Pickup Details',
+            stepIdx: 3,
+            isCancelled: false
+          },
+          cancelled: {
+            badge: 'CANCELLED',
+            accentColor: '#EF4444',
+            accentLight: '#F87171',
+            bannerBg: '#2B1216',
+            pillText: '#FFFFFF',
+            subtitle: 'ORDER CLOSED - REMOVED FROM QUEUE',
+            title: 'Order Cancelled',
+            desc: 'This 3D print order has been cancelled and removed from the production queue. No print job is active and no payment is due. If you need to modify your model file or place a revised order, reply to this email or message us on WhatsApp.',
+            cta: 'View Order Record',
+            stepIdx: -1,
+            isCancelled: true
+          }
+        };
+        const st = previewThemes[emailPreviewStatus] || previewThemes.queued;
+        const stepItems = ['Queued', 'Approved', 'Printing', 'Completed'];
+
+        return (
         <div style={{
           position: 'fixed',
           inset: 0,
-          background: 'rgba(0, 0, 0, 0.65)',
+          background: 'rgba(0, 0, 0, 0.72)',
           backdropFilter: 'blur(20px)',
           WebkitBackdropFilter: 'blur(20px)',
           display: 'flex',
@@ -4326,39 +4409,38 @@ export default function AdminDashboard({
             background: theme.surface,
             border: `1px solid ${theme.border}`,
             borderRadius: 16,
-            maxWidth: 620,
+            maxWidth: 700,
             width: '100%',
             maxHeight: '92vh',
             display: 'flex',
             flexDirection: 'column',
             overflow: 'hidden',
-            boxShadow: '0 24px 60px rgba(0, 0, 0, 0.4)'
+            boxShadow: '0 24px 60px rgba(0, 0, 0, 0.5)'
           }}>
             {/* Modal Header */}
             <div style={{
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 10,
               padding: '14px 20px',
               borderBottom: `1px solid ${theme.border}`,
               background: theme.surface
             }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Icons.Apple />
-                <div>
-                  <div style={{ fontSize: 14, fontWeight: 700, color: theme.text }}>
-                    Apple Store Email Preview
-                  </div>
-                  <div style={{ fontSize: 11, color: theme.textSecondary }}>
-                    Centurai Print OS • Orange Accent Edition
-                  </div>
+              <div>
+                <div style={{ fontSize: 14, fontWeight: 700, color: theme.text }}>
+                  Review-Style Order Email Preview
+                </div>
+                <div style={{ fontSize: 11, color: theme.textSecondary }}>
+                  Matches OrderFlow Review Page • High-Visibility State Banner
                 </div>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                {/* Segmented Control */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <div style={{
                   display: 'flex',
+                  flexWrap: 'wrap',
                   background: theme.canvas,
                   borderRadius: 980,
                   padding: 2,
@@ -4366,8 +4448,10 @@ export default function AdminDashboard({
                 }}>
                   {[
                     { id: 'queued', label: 'Queued', color: '#FF8000' },
+                    { id: 'approved', label: 'Approved', color: '#06B6D4' },
                     { id: 'printing', label: 'Printing', color: '#3B82F6' },
-                    { id: 'done', label: 'Ready', color: '#10B981' }
+                    { id: 'done', label: 'Completed', color: '#34C759' },
+                    { id: 'cancelled', label: 'Cancelled', color: '#EF4444' }
                   ].map(tab => (
                     <button
                       key={tab.id}
@@ -4380,9 +4464,9 @@ export default function AdminDashboard({
                         background: emailPreviewStatus === tab.id ? (isAppleDark ? '#2C2C2E' : '#FFFFFF') : 'transparent',
                         color: emailPreviewStatus === tab.id ? tab.color : theme.textSecondary,
                         fontSize: 11,
-                        fontWeight: 600,
+                        fontWeight: 700,
                         cursor: 'pointer',
-                        boxShadow: emailPreviewStatus === tab.id ? '0 1px 3px rgba(0,0,0,0.1)' : 'none'
+                        boxShadow: emailPreviewStatus === tab.id ? '0 1px 3px rgba(0,0,0,0.12)' : 'none'
                       }}
                     >
                       {tab.label}
@@ -4409,240 +4493,315 @@ export default function AdminDashboard({
               </div>
             </div>
 
-            {/* Modal Body: Scrollable Apple Card */}
+            {/* Modal Body: Dark Liquid Glass Review Card */}
             <div style={{
               flex: 1,
               overflowY: 'auto',
               padding: isMobile ? 12 : 24,
-              background: '#ECECF0'
+              background: '#0A0A0F'
             }}>
               <div style={{
-                maxWidth: 540,
+                maxWidth: 600,
                 margin: '0 auto',
-                background: '#F5F5F7',
+                background: '#161922',
+                border: '1px solid #2A2F3D',
                 borderRadius: 16,
                 overflow: 'hidden',
-                boxShadow: '0 8px 30px rgba(0,0,0,0.08)',
-                fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif'
+                boxShadow: '0 16px 40px rgba(0, 0, 0, 0.45)',
+                fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif',
+                color: '#F0F0F5'
               }}>
-                {/* Top Orange Accent */}
-                <div style={{ height: 3, background: '#FF8000' }} />
+                {/* Top State Color Bar */}
+                <div style={{ height: 5, background: st.accentColor }} />
 
                 {/* Header */}
-                <div style={{ padding: '28px 32px 20px', background: '#FFFFFF', textAlign: 'center' }}>
-                  <div style={{ fontSize: 20, fontWeight: 800, color: '#1D1D1F', letterSpacing: '-0.02em', marginBottom: 16 }}>
-                    ETBA3LY<span style={{ color: '#FF8000' }}>.STORE</span>
+                <div style={{ padding: '20px 24px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div>
+                    <div style={{ fontSize: 18, fontWeight: 900, letterSpacing: '-0.02em', color: '#F0F0F5' }}>
+                      ETBA3LY<span style={{ color: '#FF8000' }}>.STORE</span>
+                    </div>
+                    <div style={{ fontSize: 11, fontWeight: 600, color: '#AEAEB2', marginTop: 2 }}>
+                      Centurai Print OS · E-JUST Campus Hub
+                    </div>
                   </div>
-                  <div style={{ height: 1, background: '#D2D2D7', margin: '0 auto 16px' }} />
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{
-                      padding: '4px 12px',
-                      borderRadius: 20,
-                      fontSize: 11,
-                      fontWeight: 700,
-                      textTransform: 'uppercase',
-                      letterSpacing: '0.06em',
-                      color: emailPreviewStatus === 'done' ? '#10B981' : emailPreviewStatus === 'printing' ? '#3B82F6' : '#FF8000',
-                      background: emailPreviewStatus === 'done' ? 'rgba(16,185,129,0.08)' : emailPreviewStatus === 'printing' ? 'rgba(59,130,246,0.08)' : 'rgba(255,128,0,0.08)',
-                      border: `1px solid ${emailPreviewStatus === 'done' ? 'rgba(16,185,129,0.25)' : emailPreviewStatus === 'printing' ? 'rgba(59,130,246,0.25)' : 'rgba(255,128,0,0.25)'}`
-                    }}>
-                      {emailPreviewStatus === 'done' ? 'Complete' : emailPreviewStatus === 'printing' ? 'Printing' : 'Queued'}
-                    </span>
-                    <div style={{ textAlign: 'right' }}>
-                      <div style={{ fontSize: 13, color: '#86868B' }}>Invoice <strong style={{ color: '#1D1D1F' }}>#JP-TEST99</strong></div>
-                      <div style={{ fontSize: 11, color: '#86868B', marginTop: 2 }}>{new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}</div>
+                  <div style={{ textAlign: 'right' }}>
+                    <div style={{ fontSize: 12.5, color: '#AEAEB2' }}>Order <strong style={{ color: '#F0F0F5', fontFamily: 'monospace' }}>#JP-TEST99</strong></div>
+                    <div style={{ fontSize: 11.5, color: '#7E828E', marginTop: 2 }}>{new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}</div>
+                  </div>
+                </div>
+
+                {/* State Hero Banner */}
+                <div style={{ padding: '0 24px 16px' }}>
+                  <div style={{
+                    background: st.bannerBg,
+                    border: `2px solid ${st.accentColor}`,
+                    borderRadius: 12,
+                    padding: '18px 20px'
+                  }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+                      <span style={{
+                        display: 'inline-block',
+                        padding: '6px 14px',
+                        borderRadius: 8,
+                        background: st.accentColor,
+                        color: st.pillText,
+                        fontSize: 12,
+                        fontWeight: 900,
+                        textTransform: 'uppercase',
+                        letterSpacing: '0.08em'
+                      }}>
+                        STATE: {st.badge}
+                      </span>
+                      <span style={{
+                        fontSize: 10.5,
+                        fontWeight: 700,
+                        color: st.accentLight,
+                        textTransform: 'uppercase',
+                        letterSpacing: '0.06em'
+                      }}>
+                        {st.subtitle}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 22, fontWeight: 800, color: '#FFFFFF', letterSpacing: '-0.02em', marginBottom: 8 }}>
+                      {st.title}
+                    </div>
+                    <div style={{ fontSize: 13, lineHeight: 1.6, color: '#CBD5E1' }}>
+                      {st.desc}
                     </div>
                   </div>
                 </div>
 
-                {/* 3-Step Stepper */}
-                <div style={{ padding: '20px 32px', background: '#F5F5F7' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', position: 'relative' }}>
-                    {/* Step 1 */}
-                    <div style={{ textAlign: 'center', zIndex: 1, flex: 1 }}>
-                      <div style={{
-                        width: 22,
-                        height: 22,
-                        lineHeight: '22px',
-                        borderRadius: '50%',
-                        background: '#FF8000',
+                {/* 4-Stage Stepper */}
+                <div style={{ padding: '0 24px 18px' }}>
+                  {st.isCancelled ? (
+                    <div style={{
+                      background: '#261418',
+                      border: '1px solid #EF4444',
+                      borderRadius: 10,
+                      padding: '12px 16px',
+                      textAlign: 'center',
+                      fontSize: 12.5,
+                      fontWeight: 700,
+                      color: '#FCA5A5'
+                    }}>
+                      <span style={{
+                        display: 'inline-block',
+                        padding: '3px 10px',
+                        borderRadius: 6,
+                        background: '#EF4444',
                         color: '#FFFFFF',
                         fontSize: 10,
-                        fontWeight: 700,
-                        margin: '0 auto 4px'
-                      }}>1</div>
-                      <div style={{ fontSize: 11, fontWeight: 700, color: '#1D1D1F' }}>Queued</div>
+                        fontWeight: 800,
+                        letterSpacing: '0.08em',
+                        marginRight: 8
+                      }}>
+                        CANCELLED
+                      </span>
+                      Production Stopped &bull; Removed From Queue
                     </div>
-
-                    {/* Line 1-2 */}
-                    <div style={{ height: 1, flex: 1, background: emailPreviewStatus !== 'queued' ? '#3B82F6' : '#D2D2D7', margin: '0 -10px 18px' }} />
-
-                    {/* Step 2 */}
-                    <div style={{ textAlign: 'center', zIndex: 1, flex: 1 }}>
-                      <div style={{
-                        width: 22,
-                        height: 22,
-                        lineHeight: '22px',
-                        borderRadius: '50%',
-                        background: emailPreviewStatus !== 'queued' ? '#3B82F6' : '#FFFFFF',
-                        border: emailPreviewStatus !== 'queued' ? 'none' : '1.5px solid #D2D2D7',
-                        color: emailPreviewStatus !== 'queued' ? '#FFFFFF' : '#86868B',
-                        fontSize: 10,
-                        fontWeight: 700,
-                        margin: '0 auto 4px'
-                      }}>2</div>
-                      <div style={{ fontSize: 11, fontWeight: emailPreviewStatus !== 'queued' ? 700 : 500, color: emailPreviewStatus !== 'queued' ? '#1D1D1F' : '#86868B' }}>Printing</div>
-                    </div>
-
-                    {/* Line 2-3 */}
-                    <div style={{ height: 1, flex: 1, background: emailPreviewStatus === 'done' ? '#10B981' : '#D2D2D7', margin: '0 -10px 18px' }} />
-
-                    {/* Step 3 */}
-                    <div style={{ textAlign: 'center', zIndex: 1, flex: 1 }}>
-                      <div style={{
-                        width: 22,
-                        height: 22,
-                        lineHeight: '22px',
-                        borderRadius: '50%',
-                        background: emailPreviewStatus === 'done' ? '#10B981' : '#FFFFFF',
-                        border: emailPreviewStatus === 'done' ? 'none' : '1.5px solid #D2D2D7',
-                        color: emailPreviewStatus === 'done' ? '#FFFFFF' : '#86868B',
-                        fontSize: 10,
-                        fontWeight: 700,
-                        margin: '0 auto 4px'
-                      }}>3</div>
-                      <div style={{ fontSize: 11, fontWeight: emailPreviewStatus === 'done' ? 700 : 500, color: emailPreviewStatus === 'done' ? '#1D1D1F' : '#86868B' }}>Ready</div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Status Announcement Card */}
-                <div style={{ padding: '24px 32px', background: '#FFFFFF' }}>
-                  <div style={{
-                    fontSize: 10,
-                    fontWeight: 700,
-                    textTransform: 'uppercase',
-                    letterSpacing: '0.1em',
-                    color: emailPreviewStatus === 'done' ? '#10B981' : emailPreviewStatus === 'printing' ? '#3B82F6' : '#FF8000',
-                    marginBottom: 6
-                  }}>
-                    {emailPreviewStatus === 'done' ? 'Your print is ready for collection at the campus hub' : emailPreviewStatus === 'printing' ? 'Centurai CC1 3D Printer is manufacturing your part' : 'Your 3D design has entered the production queue'}
-                  </div>
-                  <div style={{ fontSize: 20, fontWeight: 700, color: '#1D1D1F', marginBottom: 8, letterSpacing: '-0.01em' }}>
-                    {emailPreviewStatus === 'done' ? 'Completed & Inspected' : emailPreviewStatus === 'printing' ? 'Production In Progress' : 'Order Received & Queued'}
-                  </div>
-                  <div style={{ fontSize: 13, lineHeight: 1.6, color: '#86868B' }}>
-                    {emailPreviewStatus === 'done'
-                      ? 'Great news! Your 3D print has completed manufacturing, passed post-print dimensional quality control, and is packaged for pickup at E-JUST Dormitory Hub.'
-                      : emailPreviewStatus === 'printing'
-                      ? 'Your design is currently on the build plate! Bed leveling, extrusion flow, and layer bonding calibrated for maximum structural precision.'
-                      : 'Thank you for manufacturing with Etba3ly! We have logged your order, verified the design specifications, and queued it for slicing and production.'}
-                  </div>
-                </div>
-
-                <div style={{ height: 1, background: '#D2D2D7', margin: '0 32px' }} />
-
-                {/* Merged Client + Production Info */}
-                <div style={{ padding: '20px 32px', background: '#FFFFFF' }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 20px', fontSize: 13 }}>
-                    <div>
-                      <div style={{ color: '#86868B', fontSize: 11, textTransform: 'uppercase', fontWeight: 600 }}>Client</div>
-                      <div style={{ color: '#1D1D1F', fontWeight: 600, marginTop: 2 }}>Ahmed Hassan</div>
-                    </div>
-                    <div>
-                      <div style={{ color: '#86868B', fontSize: 11, textTransform: 'uppercase', fontWeight: 600 }}>Phone</div>
-                      <div style={{ color: '#1D1D1F', marginTop: 2 }}>01012345678</div>
-                    </div>
-                    <div>
-                      <div style={{ color: '#86868B', fontSize: 11, textTransform: 'uppercase', fontWeight: 600 }}>Material</div>
-                      <div style={{ color: '#1D1D1F', marginTop: 2 }}>PLA (McLaren Orange)</div>
-                    </div>
-                    <div>
-                      <div style={{ color: '#86868B', fontSize: 11, textTransform: 'uppercase', fontWeight: 600 }}>Tracking Code</div>
-                      <div style={{ color: '#FF8000', fontWeight: 700, fontFamily: 'monospace', marginTop: 2 }}>JP-TEST99</div>
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ height: 1, background: '#D2D2D7', margin: '0 32px' }} />
-
-                {/* Invoice Table */}
-                <div style={{ padding: '20px 32px', background: '#FFFFFF' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                    <thead>
-                      <tr style={{ background: '#F5F5F7' }}>
-                        <th style={{ textAlign: 'left', padding: '8px 10px', color: '#86868B', fontWeight: 600, borderBottom: '1px solid #D2D2D7' }}>Item</th>
-                        <th style={{ textAlign: 'center', padding: '8px', color: '#86868B', fontWeight: 600, borderBottom: '1px solid #D2D2D7' }}>Weight</th>
-                        <th style={{ textAlign: 'center', padding: '8px', color: '#86868B', fontWeight: 600, borderBottom: '1px solid #D2D2D7' }}>Rate</th>
-                        <th style={{ textAlign: 'right', padding: '8px 10px', color: '#86868B', fontWeight: 600, borderBottom: '1px solid #D2D2D7' }}>Amount</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td style={{ padding: '12px 10px', borderBottom: '1px solid #D2D2D7' }}>
-                          <div style={{ fontWeight: 600, color: '#1D1D1F' }}>Centurai Calibration Cube (20mm)</div>
-                          <div style={{ color: '#86868B', fontSize: 11 }}>PLA - McLaren Orange</div>
-                        </td>
-                        <td style={{ textAlign: 'center', padding: '12px 8px', borderBottom: '1px solid #D2D2D7', color: '#1D1D1F' }}>45.0 g</td>
-                        <td style={{ textAlign: 'center', padding: '12px 8px', borderBottom: '1px solid #D2D2D7', color: '#86868B' }}>3.00 EGP/g</td>
-                        <td style={{ textAlign: 'right', padding: '12px 10px', borderBottom: '1px solid #D2D2D7', fontWeight: 600, color: '#1D1D1F' }}>135.00 EGP</td>
-                      </tr>
-                      <tr>
-                        <td colSpan={3} style={{ textAlign: 'right', padding: '8px 10px 4px', color: '#86868B' }}>Slicing Fee</td>
-                        <td style={{ textAlign: 'right', padding: '8px 10px 4px', color: '#10B981', fontWeight: 600 }}>Waived</td>
-                      </tr>
-                      <tr>
-                        <td colSpan={3} style={{ textAlign: 'right', padding: '10px 10px 4px', fontWeight: 700, color: '#1D1D1F', fontSize: 13 }}>Total</td>
-                        <td style={{ textAlign: 'right', padding: '10px 10px 4px', fontWeight: 700, color: '#FF8000', fontSize: 16, fontFamily: 'monospace' }}>135.00 EGP</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-
-                <div style={{ height: 1, background: '#D2D2D7', margin: '0 32px' }} />
-
-                {/* Tracking CTA */}
-                <div style={{ padding: '24px 32px', background: '#FFFFFF', textAlign: 'center' }}>
-                  <div style={{ fontSize: 10, fontWeight: 700, color: '#86868B', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 8 }}>
-                    Your Tracking Code
-                  </div>
-                  <div style={{ fontSize: 24, fontWeight: 800, fontFamily: 'monospace', color: '#FF8000', letterSpacing: '0.12em', marginBottom: 16 }}>
-                    JP-TEST99
-                  </div>
-                  <div>
-                    <span style={{
-                      display: 'inline-block',
-                      background: '#FF8000',
-                      color: '#FFFFFF',
-                      padding: '12px 32px',
-                      borderRadius: 8,
-                      fontSize: 14,
-                      fontWeight: 600,
-                      boxShadow: '0 2px 8px rgba(255, 128, 0, 0.25)'
+                  ) : (
+                    <div style={{
+                      background: '#1E222E',
+                      border: '1px solid #2C3140',
+                      borderRadius: 12,
+                      padding: '14px 12px',
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      justifyContent: 'space-between'
                     }}>
-                      Track Order
+                      {stepItems.map((label, idx) => {
+                        const isCompleted = emailPreviewStatus === 'done' || idx < st.stepIdx;
+                        const isCurrent = emailPreviewStatus !== 'done' && idx === st.stepIdx;
+                        return (
+                          <React.Fragment key={label}>
+                            {idx > 0 && (
+                              <div style={{
+                                height: 2,
+                                flex: 1,
+                                marginTop: 11,
+                                background: idx <= st.stepIdx ? (emailPreviewStatus === 'done' ? '#34C759' : st.accentColor) : '#2E3446'
+                              }} />
+                            )}
+                            <div style={{ textAlign: 'center', width: 76 }}>
+                              <div style={{
+                                width: 24,
+                                height: 24,
+                                lineHeight: '22px',
+                                borderRadius: '50%',
+                                background: isCurrent ? st.accentColor : isCompleted ? '#34C759' : '#161922',
+                                border: isCurrent ? `2px solid ${st.accentLight}` : isCompleted ? '1.5px solid #34C759' : '1.5px solid #3C4254',
+                                color: isCurrent ? st.pillText : isCompleted ? '#051A0E' : '#6E6E73',
+                                fontSize: 11,
+                                fontWeight: 800,
+                                margin: '0 auto 4px'
+                              }}>
+                                {idx + 1}
+                              </div>
+                              <div style={{ fontSize: 11, fontWeight: isCurrent ? 800 : isCompleted ? 700 : 500, color: isCurrent ? st.accentLight : isCompleted ? '#F0F0F5' : '#6E6E73' }}>
+                                {label}
+                              </div>
+                              {isCurrent && (
+                                <div style={{ fontSize: 9, fontWeight: 800, color: st.accentLight, letterSpacing: '0.06em', marginTop: 2 }}>
+                                  CURRENT
+                                </div>
+                              )}
+                            </div>
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Parts & Quantities */}
+                <div style={{ padding: '0 24px 16px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 10 }}>
+                    <div>
+                      <div style={{ fontSize: 15.5, fontWeight: 800, color: '#F0F0F5' }}>Parts &amp; Quantities</div>
+                      <div style={{ fontSize: 12, color: '#AEAEB2', marginTop: 2 }}>1 item, 1 total piece</div>
+                    </div>
+                    <span style={{ padding: '4px 10px', borderRadius: 8, background: '#1E222E', border: '1px solid #2C3140', fontSize: 11, fontWeight: 700, color: '#AEAEB2', textTransform: 'uppercase' }}>
+                      Order Review
                     </span>
                   </div>
-                  <div style={{ fontSize: 11, color: '#86868B', marginTop: 12 }}>
-                    Bookmark this code to check progress and pickup notice.
+                  <div style={{
+                    background: '#1E222E',
+                    border: '1px solid #2C3140',
+                    borderRadius: 10,
+                    padding: '11px 12px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12
+                  }}>
+                    <div style={{ width: 36, height: 36, lineHeight: '36px', textAlign: 'center', background: '#252A38', border: '1px solid #353B4D', borderRadius: 8, color: '#FF8000', fontSize: 11, fontWeight: 800, fontFamily: 'monospace' }}>
+                      3D
+                    </div>
+                    <div style={{ flex: 1 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 700, color: '#F0F0F5' }}>Centurai Calibration Cube (20mm)</div>
+                      <div style={{ fontSize: 12, color: '#AEAEB2', marginTop: 2 }}>45.0 g total</div>
+                    </div>
+                    <span style={{ padding: '4px 10px', borderRadius: 8, background: '#2B303E', border: '1px solid #3C4254', color: '#F0F0F5', fontSize: 12.5, fontWeight: 800 }}>
+                      &times;1
+                    </span>
                   </div>
+                </div>
+
+                {/* Two Columns: Print Settings & Contact Details */}
+                <div style={{ padding: '0 24px 16px', display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: 12 }}>
+                  <div style={{ background: '#1E222E', border: '1px solid #2C3140', borderRadius: 12, padding: 14 }}>
+                    <div style={{ fontSize: 13.5, fontWeight: 800, color: '#F0F0F5', marginBottom: 10 }}>Print Settings</div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 7, fontSize: 12.5 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#AEAEB2' }}>Material</span>
+                        <strong style={{ color: '#F0F0F5' }}>PLA</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#AEAEB2' }}>Color</span>
+                        <strong style={{ color: '#F0F0F5', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ width: 10, height: 10, borderRadius: '50%', background: '#FF8000', border: '1px solid rgba(255,255,255,0.4)' }} />
+                          McLaren Orange
+                        </strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#AEAEB2' }}>Quality</span>
+                        <strong style={{ color: '#F0F0F5' }}>Standard</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#AEAEB2' }}>Fulfillment</span>
+                        <strong style={{ color: '#F0F0F5' }}>Campus Pickup</strong>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ background: '#1E222E', border: '1px solid #2C3140', borderRadius: 12, padding: 14 }}>
+                    <div style={{ fontSize: 13.5, fontWeight: 800, color: '#F0F0F5', marginBottom: 10 }}>Contact Details</div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 7, fontSize: 12.5 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#AEAEB2' }}>Name</span>
+                        <strong style={{ color: '#F0F0F5' }}>Ahmed Hassan</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#AEAEB2' }}>Phone</span>
+                        <strong style={{ color: '#F0F0F5' }}>01012345678</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#AEAEB2' }}>Email</span>
+                        <strong style={{ color: '#F0F0F5' }}>student@ejust.edu.eg</strong>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Invoice Summary */}
+                <div style={{ padding: '0 24px 18px' }}>
+                  <div style={{ background: '#1E222E', border: '1px solid #353B4D', borderRadius: 12, padding: 16 }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 7, fontSize: 13 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#AEAEB2' }}>Combined Weight</span>
+                        <strong style={{ color: '#F0F0F5' }}>45.0 g</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#AEAEB2' }}>Pricing Rate</span>
+                        <strong style={{ color: '#F0F0F5' }}>3.50 EGP/g</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#AEAEB2' }}>Slicing Fee</span>
+                        <strong style={{ color: '#34C759' }}>Waived</strong>
+                      </div>
+                    </div>
+
+                    <div style={{ borderTop: '1px solid #2C3140', marginTop: 10, paddingTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <strong style={{ fontSize: 15.5, color: '#F0F0F5' }}>
+                        {st.isCancelled ? 'Order Total' : emailPreviewStatus === 'queued' ? 'Estimated Total' : 'Confirmed Total'}
+                      </strong>
+                      <strong style={{ fontSize: 20, fontWeight: 900, color: st.isCancelled ? '#F87171' : '#FF8000' }}>
+                        {st.isCancelled ? 'CANCELLED (0.00 EGP)' : '158.00 EGP'}
+                      </strong>
+                    </div>
+
+                    {!st.isCancelled && (
+                      <div style={{ marginTop: 10, padding: '9px 12px', background: '#161922', border: '1px solid #2C3140', borderRadius: 8, display: 'flex', justifyContent: 'space-between', fontSize: 12.5, color: '#AEAEB2' }}>
+                        <span>50% Deposit: <strong style={{ color: '#34C759' }}>79 EGP</strong></span>
+                        <span>Upon Pickup: <strong style={{ color: '#F0F0F5' }}>79 EGP</strong></span>
+                      </div>
+                    )}
+
+                    <div style={{ fontSize: 11.5, color: '#7E828E', marginTop: 10 }}>
+                      Calibrated for our 256 &times; 256 &times; 256 mm build plate. E-JUST Student Dormitory Hub.
+                    </div>
+                  </div>
+                </div>
+
+                {/* Tracking Box & CTA */}
+                <div style={{ padding: '4px 24px 24px', textAlign: 'center' }}>
+                  <div style={{ maxWidth: 320, margin: '0 auto 14px', padding: '12px 16px', background: 'rgba(255, 128, 0, 0.08)', border: '1.5px dashed rgba(255, 128, 0, 0.45)', borderRadius: 12 }}>
+                    <div style={{ fontSize: 10, fontWeight: 700, color: '#AEAEB2', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 4 }}>
+                      Tracking Code
+                    </div>
+                    <div style={{ fontSize: 22, fontWeight: 900, fontFamily: 'monospace', color: '#FF8000', letterSpacing: '0.1em' }}>
+                      JP-TEST99
+                    </div>
+                  </div>
+                  <span style={{ display: 'inline-block', background: '#FF8000', color: '#FFFFFF', padding: '12px 30px', borderRadius: 8, fontSize: 14, fontWeight: 700 }}>
+                    {st.cta}
+                  </span>
                 </div>
 
                 {/* Footer */}
-                <div style={{ padding: '20px 32px', background: '#F5F5F7', textAlign: 'center', fontSize: 11, color: '#86868B' }}>
-                  <div style={{ marginBottom: 8 }}>
-                    <span style={{ color: '#FF8000', fontWeight: 600 }}>WhatsApp</span>
-                    <span style={{ margin: '0 8px', color: '#D2D2D7' }}>|</span>
+                <div style={{ padding: '18px 24px', background: '#12151D', borderTop: '1px solid #2A2F3D', textAlign: 'center', fontSize: 11, color: '#7E828E' }}>
+                  <div style={{ marginBottom: 6 }}>
+                    <span style={{ color: '#FF8000', fontWeight: 600 }}>WhatsApp Support</span>
+                    <span style={{ margin: '0 8px', color: '#3C4254' }}>|</span>
                     <span style={{ color: '#FF8000', fontWeight: 600 }}>Email Support</span>
                   </div>
-                  <div>Etba3ly 3D Printing • Powered by Centurai Print OS</div>
-                  <div style={{ marginTop: 2 }}>Automated notification sent to customer email</div>
+                  <div style={{ color: '#AEAEB2' }}>Etba3ly 3D Printing | Powered by Centurai Print OS</div>
                 </div>
               </div>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }
