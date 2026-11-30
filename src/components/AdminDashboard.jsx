@@ -14,6 +14,9 @@ import GalleryStudioUploader from '../utils/GalleryStudioUploader';
 import DeviceLiveTelemetry from './DeviceLiveTelemetry';
 import { usePrinterLiveMonitor } from '../utils/usePrinterLiveMonitor';
 import { DEVICE_TELEMETRY_SETUP_SQL } from '../utils/printerCloudSync';
+import MathNumberInput from './MathNumberInput';
+import { evaluateMathExpression } from '../utils/mathExpression';
+import { parseOrderFiles } from '../utils/orderFiles';
 
 // ─────────────────────────────────────────────────────────────
 // Minimalist Apple HIG Icons (1.5px Stroke, SVG Monochrome)
@@ -212,6 +215,22 @@ function setOrderPaymentInNotes(notes, status, paidAmount = 0) {
   const amt = parseFloat(paidAmount) || 0;
   const tag = `[PAYMENT:${status}:${amt}]`;
   return clean ? `${clean} ${tag}` : tag;
+}
+
+function setDepositAndBalanceInNotes(notes, totalPrice) {
+  const cleanPrice = Math.max(0, Math.round((Number(totalPrice) || 0) * 100) / 100);
+  const deposit = Math.ceil(cleanPrice * 0.5);
+  const remaining = Math.max(0, Math.round((cleanPrice - deposit) * 100) / 100);
+  const cleanNotes = (notes || '')
+    .replace(/\[DEPOSIT:[^\]]+\]/gi, '')
+    .replace(/\[BALANCE:[^\]]+\]/gi, '')
+    .trim();
+  return {
+    totalPrice: cleanPrice,
+    deposit,
+    remaining,
+    notes: `${cleanNotes} [DEPOSIT:${deposit}] [BALANCE:${remaining}]`.trim()
+  };
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -588,6 +607,8 @@ export default function AdminDashboard({
   // Edit Order Details Modal
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [editingOrderData, setEditingOrderData] = useState(null);
+  const [editModalPriceError, setEditModalPriceError] = useState('');
+  const [downloadingAllFiles, setDownloadingAllFiles] = useState(false);
 
   // Quick Add Order Modal
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
@@ -715,26 +736,9 @@ export default function AdminDashboard({
     }
   };
 
-  const handleRecalculateOrderPrice = async (order) => {
-    const w = Number(order.weightgrams) || 0;
-    const h = getOrderPrintHours(order);
-    const mode = getDeliveryMode(order);
-    const quote = calculateOrderQuote({
-      items: [{ weightGrams: w, printHours: h, materialKey: order.material || 'pla' }],
-      deliveryMode: mode,
-      customSettings: pricingSettings,
-      customMaterials: materials
-    });
-
-    const newPrice = quote.customerTotal;
-    const newDeposit = quote.depositRequired;
-    const newRemaining = quote.remainingBalance;
-
-    let updatedNotes = (order.notes || '')
-      .replace(/\[DEPOSIT:[^\]]+\]/gi, '')
-      .replace(/\[BALANCE:[^\]]+\]/gi, '')
-      .trim();
-    updatedNotes = `${updatedNotes} [DEPOSIT:${newDeposit}] [BALANCE:${newRemaining}]`.trim();
+  const handleUpdateOrderPrice = async (order, nextPrice) => {
+    if (!order) return;
+    const { totalPrice: newPrice, deposit: newDeposit, remaining: newRemaining, notes: updatedNotes } = setDepositAndBalanceInNotes(order.notes, nextPrice);
 
     const priceUpdates = {
       totalprice: newPrice,
@@ -757,13 +761,67 @@ export default function AdminDashboard({
       }
       addToast(`Price updated: ${newPrice.toFixed(2)} EGP`, 'success');
     } catch (err) {
-      console.error('Failed to recalculate order price:', err);
+      console.error('Failed to update order price:', err);
       addToast('Failed to save updated price', 'error');
+      fetchOrders();
+    }
+  };
+
+  const handleRecalculateOrderPrice = async (order) => {
+    const w = Number(order.weightgrams) || 0;
+    const h = getOrderPrintHours(order);
+    const mode = getDeliveryMode(order);
+    const quote = calculateOrderQuote({
+      items: [{ weightGrams: w, printHours: h, materialKey: order.material || 'pla' }],
+      deliveryMode: mode,
+      customSettings: pricingSettings,
+      customMaterials: materials
+    });
+
+    await handleUpdateOrderPrice(order, quote.customerTotal);
+  };
+
+  const handleDownloadAllOrderFiles = async (downloadableFiles) => {
+    if (!Array.isArray(downloadableFiles) || downloadableFiles.length === 0 || downloadingAllFiles) return;
+    setDownloadingAllFiles(true);
+    try {
+      for (let i = 0; i < downloadableFiles.length; i++) {
+        const fileEntry = downloadableFiles[i];
+        try {
+          const response = await fetch(fileEntry.url);
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const blob = await response.blob();
+          const blobUrl = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = blobUrl;
+          link.download = fileEntry.rawFileName || `model_${i + 1}`;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
+        } catch {
+          const fallbackLink = document.createElement('a');
+          fallbackLink.href = fileEntry.downloadUrl || fileEntry.url;
+          fallbackLink.target = '_blank';
+          fallbackLink.rel = 'noreferrer';
+          fallbackLink.download = fileEntry.rawFileName || `model_${i + 1}`;
+          document.body.appendChild(fallbackLink);
+          fallbackLink.click();
+          document.body.removeChild(fallbackLink);
+        }
+        if (i < downloadableFiles.length - 1) {
+          await new Promise(resolve => setTimeout(resolve, 260));
+        }
+      }
+      addToast(`Started download for ${downloadableFiles.length} files`, 'success');
+    } finally {
+      setDownloadingAllFiles(false);
     }
   };
 
   const handleOpenEditModal = (order) => {
     const q = getOrderQuality(order);
+    setEditModalPriceError('');
     setEditingOrderData({
       id: order.id,
       name: order.name || '',
@@ -786,7 +844,14 @@ export default function AdminDashboard({
   const handleSaveOrderEdit = async (e) => {
     if (e) e.preventDefault();
     if (!editingOrderData) return;
+    if (editModalPriceError) {
+      addToast(editModalPriceError, 'error');
+      return;
+    }
+
     const { id, name, phone, ordername, material, weightgrams, printhours, totalprice, delivery_mode, printer, tier, layerHeight, infill, supports } = editingOrderData;
+    const priceEval = evaluateMathExpression(totalprice, { precision: 2 });
+    const resolvedPrice = priceEval.ok ? priceEval.value : Math.max(0, Number(totalprice) || 0);
 
     const currentOrder = orders.find(o => o.id === id);
     let updatedNotes = setPrinterInNotes(currentOrder?.notes || '', printer);
@@ -798,6 +863,8 @@ export default function AdminDashboard({
       .replace(/\[Mode:[^\]]+\]/gi, '')
       .trim();
     updatedNotes = `${updatedNotes} [DELIVERY:${delivery_mode || 'pickup'}] [HOURS:${printhours || 1}]`.trim();
+    const depositSync = setDepositAndBalanceInNotes(updatedNotes, resolvedPrice);
+    updatedNotes = depositSync.notes;
 
     const dbPayload = {
       name,
@@ -805,13 +872,15 @@ export default function AdminDashboard({
       ordername,
       material,
       weightgrams: Number(weightgrams) || 0,
-      totalprice: Number(totalprice) || 0,
+      totalprice: depositSync.totalPrice,
       notes: updatedNotes
     };
 
     const updatedState = {
       ...(currentOrder || {}),
       ...dbPayload,
+      deposit_required: depositSync.deposit,
+      remaining_balance: depositSync.remaining,
       printhours: Number(printhours) || 0,
       delivery_mode: delivery_mode || 'pickup'
     };
@@ -1072,7 +1141,17 @@ export default function AdminDashboard({
       customMaterials: materials
     });
 
-    const finalPrice = quickOrder.customPrice !== '' ? Number(quickOrder.customPrice) : calculatedQuote.customerTotal;
+    const customPriceStr = String(quickOrder.customPrice ?? '').trim();
+    let finalPrice = calculatedQuote.customerTotal;
+    if (customPriceStr !== '') {
+      const parsedCustom = evaluateMathExpression(customPriceStr, { precision: 2 });
+      if (!parsedCustom.ok) {
+        addToast(parsedCustom.error || 'Enter a valid custom price or math equation', 'error');
+        return;
+      }
+      finalPrice = parsedCustom.value;
+    }
+
     const trackingCode = 'ETB-' + Math.random().toString(36).substring(2, 7).toUpperCase();
 
     const qInfo = getOrderQuality(`[PROFILE:${quickOrder.tier || 'standard'}]`);
@@ -1083,7 +1162,9 @@ export default function AdminDashboard({
       infill: qInfo.infill,
       supports: true
     });
-    const enrichedNotes = `${withQualityNotes} [DELIVERY:${delivery}] [DEPOSIT:${calculatedQuote.depositRequired}] [HOURS:${h}]`.trim();
+    const baseNotes = `${withQualityNotes} [DELIVERY:${delivery}] [HOURS:${h}]`.trim();
+    const depositSync = setDepositAndBalanceInNotes(baseNotes, finalPrice);
+    const enrichedNotes = depositSync.notes;
 
     const dbPayload = {
       name: quickOrder.name || 'Direct Client',
@@ -1104,7 +1185,7 @@ export default function AdminDashboard({
       id: 'ETB-' + Date.now(),
       ...dbPayload,
       delivery_mode: delivery,
-      deposit_required: calculatedQuote.depositRequired,
+      deposit_required: depositSync.deposit,
       deposit_paid: finalPrice,
       remaining_balance: 0,
       printhours: h
@@ -2713,11 +2794,10 @@ export default function AdminDashboard({
                     <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
                       Student Rate (EGP/gram)
                     </label>
-                    <input
-                      type="number"
-                      step="0.5"
+                    <MathNumberInput
+                      precision={3}
                       value={cmsData.price_per_gram}
-                      onChange={e => setCmsData({ ...cmsData, price_per_gram: parseFloat(e.target.value) || 0 })}
+                      onValueChange={val => setCmsData({ ...cmsData, price_per_gram: val })}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                   </div>
@@ -2784,11 +2864,10 @@ export default function AdminDashboard({
                     <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
                       Micro-Order Threshold (Grams)
                     </label>
-                    <input
-                      type="number"
-                      step="0.5"
+                    <MathNumberInput
+                      precision={2}
                       value={pricingSettings.micro_order_weight_threshold || 17}
-                      onChange={e => setPricingSettings({ ...pricingSettings, micro_order_weight_threshold: parseFloat(e.target.value) || 17 })}
+                      onValueChange={val => setPricingSettings({ ...pricingSettings, micro_order_weight_threshold: val || 17 })}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
@@ -2800,11 +2879,10 @@ export default function AdminDashboard({
                     <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
                       Micro-Order Flat Price (EGP)
                     </label>
-                    <input
-                      type="number"
-                      step="5"
+                    <MathNumberInput
+                      precision={2}
                       value={pricingSettings.micro_order_flat_price || 50}
-                      onChange={e => setPricingSettings({ ...pricingSettings, micro_order_flat_price: parseFloat(e.target.value) || 50 })}
+                      onValueChange={val => setPricingSettings({ ...pricingSettings, micro_order_flat_price: val || 50 })}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
@@ -2816,11 +2894,10 @@ export default function AdminDashboard({
                     <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
                       Campus Pickup Minimum (EGP)
                     </label>
-                    <input
-                      type="number"
-                      step="5"
+                    <MathNumberInput
+                      precision={2}
                       value={pricingSettings.pickup_minimum}
-                      onChange={e => setPricingSettings({ ...pricingSettings, pickup_minimum: parseFloat(e.target.value) || 0 })}
+                      onValueChange={val => setPricingSettings({ ...pricingSettings, pickup_minimum: val })}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
@@ -2832,11 +2909,10 @@ export default function AdminDashboard({
                     <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
                       Shipping Minimum (EGP)
                     </label>
-                    <input
-                      type="number"
-                      step="5"
+                    <MathNumberInput
+                      precision={2}
                       value={pricingSettings.shipping_minimum}
-                      onChange={e => setPricingSettings({ ...pricingSettings, shipping_minimum: parseFloat(e.target.value) || 0 })}
+                      onValueChange={val => setPricingSettings({ ...pricingSettings, shipping_minimum: val })}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
@@ -2900,11 +2976,10 @@ export default function AdminDashboard({
                         <label style={{ display: 'block', fontSize: 10, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                           Selling (EGP/g)
                         </label>
-                        <input
-                          type="number"
-                          step="0.05"
+                        <MathNumberInput
+                          precision={3}
                           value={newFilament.selling_rate}
-                          onChange={e => setNewFilament({ ...newFilament, selling_rate: parseFloat(e.target.value) || 0 })}
+                          onValueChange={val => setNewFilament({ ...newFilament, selling_rate: val })}
                           style={{ width: '100%', padding: '6px 10px', borderRadius: 6, background: theme.surface, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                         />
                       </div>
@@ -2913,11 +2988,10 @@ export default function AdminDashboard({
                         <label style={{ display: 'block', fontSize: 10, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                           Cost (EGP/g)
                         </label>
-                        <input
-                          type="number"
-                          step="0.05"
+                        <MathNumberInput
+                          precision={3}
                           value={newFilament.cost}
-                          onChange={e => setNewFilament({ ...newFilament, cost: parseFloat(e.target.value) || 0 })}
+                          onValueChange={val => setNewFilament({ ...newFilament, cost: val })}
                           style={{ width: '100%', padding: '6px 10px', borderRadius: 6, background: theme.surface, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                         />
                       </div>
@@ -2966,20 +3040,20 @@ export default function AdminDashboard({
                               />
                             </td>
                             <td style={{ padding: '8px 10px' }}>
-                              <input
-                                type="number"
-                                step="0.05"
+                              <MathNumberInput
+                                precision={3}
+                                showPreviewBadge={false}
                                 value={data.selling_rate}
-                                onChange={e => setMaterials({ ...materials, [key]: { ...data, selling_rate: parseFloat(e.target.value) || 0 } })}
+                                onValueChange={val => setMaterials({ ...materials, [key]: { ...data, selling_rate: val } })}
                                 style={{ width: 90, padding: '4px 8px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                               />
                             </td>
                             <td style={{ padding: '8px 10px' }}>
-                              <input
-                                type="number"
-                                step="0.05"
+                              <MathNumberInput
+                                precision={3}
+                                showPreviewBadge={false}
                                 value={data.cost}
-                                onChange={e => setMaterials({ ...materials, [key]: { ...data, cost: parseFloat(e.target.value) || 0 } })}
+                                onValueChange={val => setMaterials({ ...materials, [key]: { ...data, cost: val } })}
                                 style={{ width: 90, padding: '4px 8px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                               />
                             </td>
@@ -3515,11 +3589,36 @@ export default function AdminDashboard({
                       </span>
                     </div>
 
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, fontSize: 13 }}>
                       <span style={{ color: theme.textSecondary }}>Total Order Amount</span>
-                      <strong style={{ fontSize: 16, color: theme.text }}>
-                        {Number(selectedOrder.totalprice || 0).toFixed(2)} EGP
-                      </strong>
+                      <MathNumberInput
+                        aria-label="Total Order Amount (EGP)"
+                        value={Number(selectedOrder.totalprice || 0)}
+                        precision={2}
+                        commitOnEnter={true}
+                        revertOnInvalid={true}
+                        suffix="EGP"
+                        onInvalid={(msg) => addToast(msg, 'error')}
+                        onCommit={(nextVal) => {
+                          const currentVal = Number(selectedOrder.totalprice || 0);
+                          if (Math.abs(nextVal - currentVal) > 0.001) {
+                            handleUpdateOrderPrice(selectedOrder, nextVal);
+                          }
+                        }}
+                        style={{
+                          width: 132,
+                          padding: '5px 38px 5px 10px',
+                          borderRadius: 6,
+                          background: theme.surface,
+                          border: `1px solid ${theme.border}`,
+                          color: theme.text,
+                          fontSize: 14,
+                          fontWeight: 700,
+                          textAlign: 'right',
+                          fontVariantNumeric: 'tabular-nums'
+                        }}
+                        suffixStyle={{ color: theme.textSecondary, fontSize: 11 }}
+                      />
                     </div>
 
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
@@ -3529,29 +3628,114 @@ export default function AdminDashboard({
                       </span>
                     </div>
 
-                    {selectedOrder.fileurl && (
-                      <div style={{ marginTop: 12, paddingTop: 12, borderTop: `1px solid ${theme.borderSubtle}` }}>
-                        <a
-                          href={selectedOrder.fileurl.split(',')[0]}
-                          target="_blank"
-                          rel="noreferrer"
-                          style={{
-                            display: 'block',
-                            textAlign: 'center',
-                            padding: '8px 14px',
-                            borderRadius: 8,
-                            background: theme.buttonSecondaryBg,
-                            color: theme.text,
-                            textDecoration: 'none',
-                            fontSize: 12,
-                            fontWeight: 600,
-                            border: `1px solid ${theme.border}`
-                          }}
-                        >
-                          Download 3D STL Model File &rarr;
-                        </a>
-                      </div>
-                    )}
+                    {(() => {
+                      const { files: orderFiles, downloadableFiles } = parseOrderFiles(selectedOrder.fileurl, selectedOrder.notes);
+                      if (orderFiles.length === 0) return null;
+
+                      return (
+                        <div style={{ marginTop: 12, paddingTop: 12, borderTop: `1px solid ${theme.borderSubtle}`, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                            <span style={{ fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                              Model Files ({orderFiles.length})
+                            </span>
+                            {downloadableFiles.length > 1 && (
+                              <button
+                                type="button"
+                                disabled={downloadingAllFiles}
+                                onClick={() => handleDownloadAllOrderFiles(downloadableFiles)}
+                                style={{
+                                  padding: '4px 10px',
+                                  borderRadius: 980,
+                                  background: theme.accent,
+                                  color: '#ffffff',
+                                  border: 'none',
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  cursor: downloadingAllFiles ? 'wait' : 'pointer',
+                                  opacity: downloadingAllFiles ? 0.7 : 1
+                                }}
+                              >
+                                {downloadingAllFiles ? 'Downloading...' : `Download All (${downloadableFiles.length})`}
+                              </button>
+                            )}
+                          </div>
+
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            {orderFiles.map((fileEntry) => (
+                              <div
+                                key={`${fileEntry.index}-${fileEntry.url}`}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  padding: '8px 10px',
+                                  borderRadius: 8,
+                                  background: theme.buttonSecondaryBg,
+                                  border: `1px solid ${theme.border}`
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    flexShrink: 0,
+                                    fontSize: 10,
+                                    fontWeight: 700,
+                                    padding: '2px 6px',
+                                    borderRadius: 5,
+                                    background: isAppleDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.06)',
+                                    color: fileEntry.isStorage ? theme.accent : theme.textSecondary,
+                                    letterSpacing: '0.03em'
+                                  }}
+                                >
+                                  {fileEntry.ext}
+                                </span>
+
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <div
+                                    title={fileEntry.displayName}
+                                    style={{
+                                      fontSize: 12,
+                                      fontWeight: 600,
+                                      color: theme.text,
+                                      whiteSpace: 'nowrap',
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis'
+                                    }}
+                                  >
+                                    {fileEntry.displayName}
+                                  </div>
+                                  {(fileEntry.quantity > 1 || fileEntry.weightText) && (
+                                    <div style={{ fontSize: 10.5, color: theme.textSecondary, marginTop: 1 }}>
+                                      {fileEntry.quantity > 1 ? `Qty x${fileEntry.quantity}` : 'Qty x1'}
+                                      {fileEntry.weightText ? ` · ${fileEntry.weightText}` : ''}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <a
+                                  href={fileEntry.downloadUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  download={fileEntry.isStorage ? fileEntry.rawFileName : undefined}
+                                  style={{
+                                    flexShrink: 0,
+                                    padding: '5px 10px',
+                                    borderRadius: 6,
+                                    background: theme.surface,
+                                    color: theme.text,
+                                    textDecoration: 'none',
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    border: `1px solid ${theme.border}`
+                                  }}
+                                >
+                                  {fileEntry.isStorage ? 'Download' : 'Open'}
+                                </a>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 
@@ -4041,11 +4225,10 @@ export default function AdminDashboard({
                 <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                   Weight (grams)
                 </label>
-                <input
-                  type="number"
-                  step="0.5"
+                <MathNumberInput
+                  precision={2}
                   value={editingOrderData.weightgrams}
-                  onChange={e => setEditingOrderData({ ...editingOrderData, weightgrams: parseFloat(e.target.value) || 0 })}
+                  onValueChange={val => setEditingOrderData({ ...editingOrderData, weightgrams: val })}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
               </div>
@@ -4054,11 +4237,10 @@ export default function AdminDashboard({
                 <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                   Print Time (hrs)
                 </label>
-                <input
-                  type="number"
-                  step="0.1"
+                <MathNumberInput
+                  precision={2}
                   value={editingOrderData.printhours}
-                  onChange={e => setEditingOrderData({ ...editingOrderData, printhours: parseFloat(e.target.value) || 0 })}
+                  onValueChange={val => setEditingOrderData({ ...editingOrderData, printhours: val })}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
               </div>
@@ -4069,13 +4251,19 @@ export default function AdminDashboard({
                 <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                   Total Price (EGP)
                 </label>
-                <input
-                  type="number"
-                  step="1"
+                <MathNumberInput
+                  precision={2}
                   value={editingOrderData.totalprice}
-                  onChange={e => setEditingOrderData({ ...editingOrderData, totalprice: parseFloat(e.target.value) || 0 })}
+                  onValueChange={val => {
+                    setEditModalPriceError('');
+                    setEditingOrderData({ ...editingOrderData, totalprice: val });
+                  }}
+                  onInvalid={msg => setEditModalPriceError(msg)}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
+                {editModalPriceError && (
+                  <div style={{ fontSize: 11, color: '#ff3b30', marginTop: 4 }}>{editModalPriceError}</div>
+                )}
               </div>
 
               <div>
@@ -4241,11 +4429,10 @@ export default function AdminDashboard({
                 <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                   Weight (grams)
                 </label>
-                <input
-                  type="number"
-                  step="0.5"
+                <MathNumberInput
+                  precision={2}
                   value={quickOrder.weightGrams}
-                  onChange={e => setQuickOrder({ ...quickOrder, weightGrams: parseFloat(e.target.value) || 0 })}
+                  onValueChange={val => setQuickOrder({ ...quickOrder, weightGrams: val })}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
               </div>
@@ -4256,11 +4443,10 @@ export default function AdminDashboard({
                 <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                   Print Time (hrs)
                 </label>
-                <input
-                  type="number"
-                  step="0.1"
+                <MathNumberInput
+                  precision={2}
                   value={quickOrder.printHours}
-                  onChange={e => setQuickOrder({ ...quickOrder, printHours: parseFloat(e.target.value) || 0 })}
+                  onValueChange={val => setQuickOrder({ ...quickOrder, printHours: val })}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
               </div>
@@ -4269,12 +4455,13 @@ export default function AdminDashboard({
                 <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                   Custom Price (Leave empty for dynamic)
                 </label>
-                <input
-                  type="number"
-                  step="1"
-                  placeholder="Auto-calculated"
+                <MathNumberInput
+                  allowEmpty
+                  emptyValue=""
+                  precision={2}
+                  placeholder="Auto-calculated (e.g. 600 / 2)"
                   value={quickOrder.customPrice}
-                  onChange={e => setQuickOrder({ ...quickOrder, customPrice: e.target.value })}
+                  onValueChange={val => setQuickOrder({ ...quickOrder, customPrice: val === '' ? '' : String(val) })}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
               </div>

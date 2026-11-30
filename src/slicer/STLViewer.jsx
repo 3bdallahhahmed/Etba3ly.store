@@ -4,7 +4,7 @@
 import React, { useRef, useEffect, useState, useImperativeHandle, forwardRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { parseModelArrayBuffer } from './modelLoader.js';
 import {
   PRINTER_PROFILES,
   autoOrientForPrinting,
@@ -230,43 +230,48 @@ const STLViewer = forwardRef(function STLViewer({
     };
   }, [height]);
 
-  // Load and Parse STL File
+  // Load and Parse STL / 3MF File
   useEffect(() => {
     if (!file && !fileUrl) {
       clearModel();
       return;
     }
 
+    let cancelled = false;
     setLoading(true);
-    setLoadingText('Loading & orienting STL...');
-
-    const loader = new STLLoader();
+    setLoadingText('Loading & orienting 3D model...');
 
     if (file instanceof File) {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        try {
-          const geo = loader.parse(e.target.result);
+      file.arrayBuffer()
+        .then((buffer) => {
+          if (cancelled) return;
+          const geo = parseModelArrayBuffer(buffer, file.name);
           applyGeometry(geo);
-        } catch (err) {
-          console.error('Error parsing STL:', err);
-          setLoading(false);
-        }
-      };
-      reader.readAsArrayBuffer(file);
+        })
+        .catch((err) => {
+          console.error('Error parsing 3D model:', err);
+          if (!cancelled) setLoading(false);
+        });
     } else if (typeof fileUrl === 'string' && fileUrl.trim()) {
-      loader.load(
-        fileUrl,
-        (geo) => {
+      fetch(fileUrl)
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.arrayBuffer();
+        })
+        .then((buffer) => {
+          if (cancelled) return;
+          const geo = parseModelArrayBuffer(buffer, fileUrl);
           applyGeometry(geo);
-        },
-        undefined,
-        (err) => {
-          console.error('Error loading remote STL:', err);
-          setLoading(false);
-        }
-      );
+        })
+        .catch((err) => {
+          console.error('Error loading remote 3D model:', err);
+          if (!cancelled) setLoading(false);
+        });
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [file, fileUrl]);
 
   // Update mesh color when color prop changes

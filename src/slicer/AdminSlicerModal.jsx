@@ -4,6 +4,7 @@
 import React, { useState, useRef } from 'react';
 import STLViewer from './STLViewer.jsx';
 import { generateElegooGcode } from './slicerEngine.js';
+import MathNumberInput from '../components/MathNumberInput.jsx';
 
 export default function AdminSlicerModal({
   isOpen,
@@ -25,9 +26,9 @@ export default function AdminSlicerModal({
 
   if (!isOpen || !order) return null;
 
-  // Find STL URL
-  const fileUrls = (order.fileurl || '').split(',').filter(Boolean);
-  const stlUrl = fileUrls.find(u => u.toLowerCase().endsWith('.stl')) || fileUrls[0];
+  // Find primary 3D model URL (.stl or .3mf)
+  const fileUrls = (order.fileurl || '').split(',').map(u => u.trim()).filter(Boolean);
+  const stlUrl = fileUrls.find(u => /\.(stl|3mf)(\?|#|$)/i.test(u)) || fileUrls[0];
 
   function handleMetricsUpdate(data) {
     setMetrics(data);
@@ -204,13 +205,15 @@ export default function AdminSlicerModal({
                     </button>
                   )}
                 </div>
-                <input
-                  type="number"
-                  step="0.5"
+                <MathNumberInput
+                  allowEmpty
+                  emptyValue=""
+                  precision={2}
                   value={customPrice !== '' ? customPrice : Number(autoPrice).toFixed(2)}
-                  onChange={(e) => setCustomPrice(e.target.value)}
-                  style={{ width: '100%', marginTop: 6, padding: '8px 12px', fontSize: 15, fontWeight: 800, color: 'var(--accent)' }}
-                  placeholder="Enter custom price"
+                  onValueChange={(val) => setCustomPrice(val === '' ? '' : String(val))}
+                  wrapperStyle={{ marginTop: 6 }}
+                  style={{ width: '100%', padding: '8px 12px', fontSize: 15, fontWeight: 800, color: 'var(--accent)' }}
+                  placeholder="Enter custom price or equation (e.g. 600 / 2)"
                 />
               </div>
 

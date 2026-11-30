@@ -1,4 +1,5 @@
 import AdminDashboard from "./components/AdminDashboard";
+import MathNumberInput from "./components/MathNumberInput";
 import FloatingWhatsAppButton from "./components/FloatingWhatsAppButton";
 import OrderFlow from "./components/OrderFlow";
 import { buildWhatsAppUrl } from "./utils/whatsapp";
@@ -17,7 +18,7 @@ import { Environment, Float, Html, useProgress, useGLTF, useEnvironment } from "
 import * as THREE from "three";
 import STLViewer from "./slicer/STLViewer.jsx";
 import { estimatePrintMetrics } from "./slicer/slicerEngine.js";
-import { parseAndOrientStlFile, renderStlThumbnail } from "./slicer/stlThumbnail.js";
+import { parseAndOrientModelFile, renderStlThumbnail } from "./slicer/stlThumbnail.js";
 import GalleryStudioUploader from "./utils/GalleryStudioUploader.jsx";
 import { processPartImageFile } from "./utils/partImageProcessor.js";
 import { upscaleImageFile } from "./utils/imageUpscaler.js";
@@ -282,13 +283,13 @@ function AdminOrderCardFooter({ order, config, onUpdateWeight, onUpdatePrice }) 
     onUpdateWeight(order.id, w, p);
   };
 
-  const handlePriceChange = (e) => {
-    setPriceVal(e.target.value);
+  const handlePriceValueChange = (nextVal) => {
+    setPriceVal(String(nextVal));
     setIsManualPrice(true);
   };
 
-  const commitPrice = () => {
-    const p = parseFloat(priceVal);
+  const commitPrice = (overrideVal) => {
+    const p = parseFloat(overrideVal !== undefined ? overrideVal : priceVal);
     if (!isNaN(p)) {
       onUpdatePrice(order.id, Math.max(0, p));
     }
@@ -323,20 +324,14 @@ function AdminOrderCardFooter({ order, config, onUpdateWeight, onUpdatePrice }) 
         <label style={{ margin: 0, whiteSpace: "nowrap", fontSize: 12, color: "var(--accent)", fontWeight: 700 }}>
           Price (EGP)
         </label>
-        <input
-          type="number"
-          step="0.5"
-          min="0"
+        <MathNumberInput
           value={priceVal}
+          precision={2}
+          commitOnEnter={true}
+          revertOnInvalid={true}
           placeholder="0.00"
-          onChange={handlePriceChange}
-          onBlur={commitPrice}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.currentTarget.blur();
-              commitPrice();
-            }
-          }}
+          onValueChange={handlePriceValueChange}
+          onCommit={(val) => commitPrice(val)}
           style={{
             width: 110,
             padding: "6px 10px",
@@ -346,7 +341,7 @@ function AdminOrderCardFooter({ order, config, onUpdateWeight, onUpdatePrice }) 
             borderColor: isManualPrice ? "rgba(96, 165, 250, 0.4)" : undefined,
             textAlign: "right"
           }}
-          title={isManualPrice ? "Custom manual price override" : "Calculated automatically from weight x rate"}
+          title={isManualPrice ? "Custom manual price override" : "Calculated automatically from weight x rate (supports equations like 600 / 2)"}
         />
       </div>
     </div>
@@ -371,6 +366,10 @@ function inspectArchiveBuffer(buffer) {
   }
 
   const stlFiles = [];
+  const isModelEntry = (name) => {
+    const lower = String(name || "").toLowerCase();
+    return lower.endsWith(".stl") || lower.endsWith(".3mf");
+  };
 
   // Method 1: Local file headers and central directory parsing for ZIP
   if (isZip) {
@@ -383,7 +382,7 @@ function inspectArchiveBuffer(buffer) {
         if (nameStart + nameLen <= bytes.length) {
           const nameBytes = bytes.slice(nameStart, nameStart + nameLen);
           const name = new TextDecoder().decode(nameBytes);
-          if (name.toLowerCase().endsWith(".stl") && !stlFiles.includes(name)) {
+          if (isModelEntry(name) && !stlFiles.includes(name)) {
             stlFiles.push(name);
           }
         }
@@ -396,7 +395,7 @@ function inspectArchiveBuffer(buffer) {
         if (nameStart + nameLen <= bytes.length) {
           const nameBytes = bytes.slice(nameStart, nameStart + nameLen);
           const name = new TextDecoder().decode(nameBytes);
-          if (name.toLowerCase().endsWith(".stl") && !stlFiles.includes(name)) {
+          if (isModelEntry(name) && !stlFiles.includes(name)) {
             stlFiles.push(name);
           }
         }
@@ -407,15 +406,15 @@ function inspectArchiveBuffer(buffer) {
     }
   }
 
-  // Method 2: Comprehensive string scan across buffer for any .stl file references (covers RAR4, RAR5, and ZIP central directories)
+  // Method 2: Comprehensive string scan across buffer for any .stl or .3mf file references (covers RAR4, RAR5, and ZIP central directories)
   if (stlFiles.length === 0) {
     const text = new TextDecoder("latin1").decode(bytes);
-    const matches = text.match(/[a-zA-Z0-9_\-\.\s\/\\]+\.stl\b/gi) || [];
+    const matches = text.match(/[a-zA-Z0-9_\-\.\s\/\\]+\.(?:stl|3mf)\b/gi) || [];
     for (const match of matches) {
       const clean = match.trim().replace(/^[\x00-\x1F]+/, "");
-      if (clean.toLowerCase().endsWith(".stl") && clean.length >= 5 && !clean.includes("\n") && !clean.includes("\r")) {
+      if (isModelEntry(clean) && clean.length >= 5 && !clean.includes("\n") && !clean.includes("\r")) {
         const baseName = clean.split(/[\/\\]/).pop();
-        if (baseName && baseName.toLowerCase().endsWith(".stl") && !stlFiles.includes(baseName)) {
+        if (baseName && isModelEntry(baseName) && !stlFiles.includes(baseName)) {
           stlFiles.push(baseName);
         }
       }
@@ -1201,7 +1200,7 @@ export default function App() {
 
   const itemEstimates = useMemo(() => {
     return orderItems.map((item) => {
-      if (item.kind !== "stl" || !item.geometry) {
+      if ((item.kind !== "stl" && item.kind !== "3mf") || !item.geometry) {
         return { id: item.id, estimate: null };
       }
       const estimate = estimatePrintMetrics(item.geometry, {
@@ -1223,6 +1222,7 @@ export default function App() {
     let totalModelSeconds = 0;
     let stlCount = 0;
     let archiveCount = 0;
+    let unparsedModelCount = 0;
     let firstDims = null;
 
     orderItems.forEach((item, idx) => {
@@ -1245,6 +1245,8 @@ export default function App() {
         if (!firstDims && est.metrics) {
           firstDims = est.metrics;
         }
+      } else {
+        unparsedModelCount += 1;
       }
     });
 
@@ -1275,7 +1277,7 @@ export default function App() {
       estimatedTotal,
       depositRequired,
       remainingBalance,
-      hasPendingQuoteItems: archiveCount > 0 || hasLink,
+      hasPendingQuoteItems: archiveCount > 0 || unparsedModelCount > 0 || hasLink,
       firstDims
     };
   }, [orderItems, itemEstimates, enableSupports, config.micro_order_weight_threshold, config.micro_order_flat_price, activeOrderRate, newOrder.fileLink]);
@@ -1289,7 +1291,7 @@ export default function App() {
       setOrderItems((prev) => {
         let changed = false;
         const next = prev.map((item) => {
-          if (item.kind !== "stl" || !item.geometry || item.thumbColor === activeColor) {
+          if ((item.kind !== "stl" && item.kind !== "3mf") || !item.geometry || item.thumbColor === activeColor) {
             return item;
           }
           const nextThumb = renderStlThumbnail(item.geometry, activeColor);
@@ -1923,20 +1925,20 @@ export default function App() {
     if (files.length === 0) return;
     const invalid = files.filter(f => {
       const name = f.name.toLowerCase();
-      return !name.endsWith(".stl") && !name.endsWith(".zip") && !name.endsWith(".rar");
+      return !name.endsWith(".stl") && !name.endsWith(".3mf") && !name.endsWith(".zip") && !name.endsWith(".rar");
     });
     if (invalid.length > 0) {
-      setFileError("Only .stl, .zip, or .rar files accepted.");
+      setFileError("Only .stl, .3mf, .zip, or .rar files accepted.");
       return;
     }
 
-    // Validate archives contain STL files before appending
+    // Validate archives contain STL or 3MF files before appending
     for (const file of files) {
       const lower = file.name.toLowerCase();
       if (lower.endsWith(".zip") || lower.endsWith(".rar")) {
         const inspection = await inspectArchiveForStl(file);
         if (!inspection.hasStl) {
-          setFileError(`No .stl 3D model files found inside archive "${file.name}". Please ensure your archive contains at least one .stl file.`);
+          setFileError(`No .stl or .3mf 3D model files found inside archive "${file.name}". Please ensure your archive contains at least one .stl or .3mf file.`);
           return;
         }
       }
@@ -1946,16 +1948,17 @@ export default function App() {
     const parsedEntries = [];
     for (const file of files) {
       const lower = file.name.toLowerCase();
-      if (lower.endsWith(".stl")) {
+      if (lower.endsWith(".stl") || lower.endsWith(".3mf")) {
+        const modelKind = lower.endsWith(".3mf") ? "3mf" : "stl";
         try {
-          const geometry = await parseAndOrientStlFile(file);
+          const geometry = await parseAndOrientModelFile(file);
           const thumbnail = renderStlThumbnail(geometry, activeColor);
           parsedEntries.push({
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             file,
             name: file.name,
             size: file.size,
-            kind: "stl",
+            kind: modelKind,
             quantity: 1,
             geometry,
             thumbnail,
@@ -1963,18 +1966,18 @@ export default function App() {
             parseError: null
           });
         } catch (err) {
-          console.warn("STL parse warning:", err);
+          console.warn("3D model parse warning:", err);
           parsedEntries.push({
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             file,
             name: file.name,
             size: file.size,
-            kind: "stl",
+            kind: modelKind,
             quantity: 1,
             geometry: null,
             thumbnail: null,
             thumbColor: activeColor,
-            parseError: "Could not parse STL preview"
+            parseError: `Could not parse ${modelKind.toUpperCase()} preview`
           });
         }
       } else {
@@ -2122,7 +2125,7 @@ export default function App() {
     const hasLink = Boolean(cleanLink);
 
     if (!hasFiles && !hasLink) {
-      errors.file = "Please upload a 3D file (.stl, .zip, .rar) or share a model link.";
+      errors.file = "Please upload a 3D file (.stl, .3mf, .zip, .rar) or share a model link.";
     }
     if (hasLink && !isValidUrl(cleanLink)) {
       errors.fileLink = "Please enter a valid URL (e.g. https://www.printables.com/model/...)";
@@ -2150,7 +2153,7 @@ export default function App() {
 
       for (let i = 0; i < orderItems.length; i++) {
         const file = orderItems[i].file;
-        const fileName = `${Date.now()}-${file.name.replace(/[^a-zA-Z0-9.\-_]/g, "_")}`;
+        const fileName = `${Date.now()}-${i}-${file.name.replace(/[^a-zA-Z0-9.\-_]/g, "_")}`;
 
         await uploadFileWithProgress(file, fileName, (filePercent, fileLoaded) => {
           const currentTotal = uploadedBytesSoFar + fileLoaded;
