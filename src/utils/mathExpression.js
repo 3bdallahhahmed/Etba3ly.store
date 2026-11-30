@@ -86,7 +86,7 @@ function tokenizeExpression(expr) {
 export function evaluateMathExpression(raw, options = {}) {
   const {
     allowNegative = false,
-    min = 0,
+    min = allowNegative ? -Infinity : 0,
     max = Infinity,
     precision = 2
   } = options;

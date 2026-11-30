@@ -2,7 +2,7 @@
 // Parses comma-separated order file URLs / external links and [PARTS:...] metadata tags.
 
 export function parsePartsFromNotes(notes = '') {
-  const match = String(notes || '').match(/\[PARTS:([^\]]+)\]/i);
+  const match = String(notes || '').match(/\[PARTS:(.*?)\](?=\s*(?:\[|$))/i);
   if (!match) return [];
 
   return match[1]
@@ -46,7 +46,7 @@ function sanitizeFileNameForMatch(name) {
 
 export function parseOrderFiles(fileurl = '', notes = '') {
   const rawUrls = String(fileurl || '')
-    .split(',')
+    .split(/[\r\n,]+/)
     .map(u => u.trim())
     .filter(Boolean);
 
@@ -106,7 +106,8 @@ export function parseOrderFiles(fileurl = '', notes = '') {
       displayName: isStorage ? cleanName : `${detectPlatform(url)}: ${url.replace(/^https?:\/\//i, '')}`,
       rawFileName: cleanName,
       ext,
-      platform: isStorage ? ext : detectPlatform(url),
+      platform: isSupabaseStorage ? ext : detectPlatform(url),
+      isDownloadable: isStorage,
       quantity: matchedPart?.quantity || 1,
       weightText: matchedPart?.weightText || ''
     };

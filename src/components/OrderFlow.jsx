@@ -135,6 +135,7 @@ export default function OrderFlow({
   onRemoveItem,
   onClearItems,
   fileError,
+  isParsingFiles = false,
   formErrors,
   setFormErrors,
   handlePhoneChange,
@@ -566,7 +567,9 @@ export default function OrderFlow({
                               <span>
                                 {unitWeight.toFixed(1)} g each
                                 {item.quantity > 1 ? ` (${lineWeight.toFixed(1)} g total)` : ""}
-                                {dims ? ` · ${dims.width}×${dims.depth}×${dims.height} mm` : ""}
+                                {est.isMultiPlate
+                                  ? ` · ${est.plateCount} plates`
+                                  : (dims ? ` · ${dims.width}×${dims.depth}×${dims.height} mm` : "")}
                               </span>
                             ) : (
                               <span>{item.parseError ? "Workshop will verify size" : "Calculating..."}</span>
@@ -686,6 +689,12 @@ export default function OrderFlow({
               {(fileError || formErrors.file || formErrors.fileLink) && (
                 <div role="alert" className="order-inline-error">
                   {fileError || formErrors.file || formErrors.fileLink}
+                </div>
+              )}
+
+              {isParsingFiles && (
+                <div role="status" aria-live="polite" style={{ marginTop: 8, fontSize: 12.5, fontWeight: 600, color: "var(--accent)" }}>
+                  Processing 3D model geometry &amp; weight...
                 </div>
               )}
             </div>

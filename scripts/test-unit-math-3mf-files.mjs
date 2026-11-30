@@ -1,4 +1,5 @@
 import assert from 'node:assert';
+import fs from 'node:fs';
 import * as THREE from 'three';
 import { zipSync, strToU8 } from 'three/examples/jsm/libs/fflate.module.js';
 import {
@@ -8,7 +9,7 @@ import {
 } from '../src/utils/mathExpression.js';
 import { parseOrderFiles, parsePartsFromNotes } from '../src/utils/orderFiles.js';
 import { parseModelArrayBuffer, is3mfFileName } from '../src/slicer/modelLoader.js';
-import { calculateMeshMetrics } from '../src/slicer/slicerEngine.js';
+import { calculateMeshMetrics, estimatePrintMetrics, sliceMesh } from '../src/slicer/slicerEngine.js';
 
 console.log('Running Unit Tests for Math Input, Multi-File Order Parsing, and 3MF Loader...\n');
 
@@ -47,6 +48,11 @@ console.log('Running Unit Tests for Math Input, Multi-File Order Parsing, and 3M
   const negClamped = evaluateMathExpression('10 - 50', { precision: 2 });
   assert.strictEqual(negClamped.ok, true);
   assert.strictEqual(negClamped.value, 0);
+
+  // Explicit allowNegative preserves negative values
+  const negAllowed = evaluateMathExpression('-5', { allowNegative: true, precision: 2 });
+  assert.strictEqual(negAllowed.ok, true);
+  assert.strictEqual(negAllowed.value, -5);
 
   // Division by zero & syntax errors fail cleanly without returning NaN or 0
   const divZero = evaluateMathExpression('600 / 0');
@@ -104,7 +110,14 @@ console.log('Running Unit Tests for Math Input, Multi-File Order Parsing, and 3M
   assert.strictEqual(parsed.files[2].platform, 'Printables');
   assert.strictEqual(parsed.files[2].downloadUrl, url3);
 
-  console.log('[PASS] Multi-File Order Parsing (all uploaded files, clean names, ?download= params, parts matching)');
+  // Newline-separated URLs & ']' inside part name
+  const nlParsed = parseOrderFiles(`${url1}\n${url2}`, '[PARTS:bracket [v2].stl x2 (10g) | housing_top.3mf x1]');
+  assert.strictEqual(nlParsed.files.length, 2, 'Newline-separated file URLs must both be parsed');
+  assert.strictEqual(nlParsed.parts.length, 2, 'Brackets inside part name must not truncate [PARTS:...]');
+  assert.strictEqual(nlParsed.parts[0].name, 'bracket [v2].stl');
+  assert.strictEqual(nlParsed.parts[1].name, 'housing_top.3mf');
+
+  console.log('[PASS] Multi-File Order Parsing (all uploaded files, newline split, brackets in names, ?download= params, parts matching)');
 }
 
 // ---------------------------------------------------------------------------
@@ -355,7 +368,90 @@ function createBox3mfBuffer({ unit = 'millimeter', size = 10, productionSplit = 
   const stlMetrics = calculateMeshMetrics(stlGeo);
   assert.ok(Math.abs(stlMetrics.volumeCm3 - 1.0) < 0.01);
 
-  console.log('[PASS] 3MF & STL Model Loader (mm, cm unit scaling, Bambu Production Extension, binary STL)');
+  // Two Production Extension sub-models BOTH using objectid="1" via p:path (no collision overwrite)
+  const relsXmlMulti = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel" />
+</Relationships>`;
+  const boxVerts20 = `
+    <vertex x="0" y="0" z="0" /><vertex x="20" y="0" z="0" />
+    <vertex x="20" y="20" z="0" /><vertex x="0" y="20" z="0" />
+    <vertex x="0" y="0" z="20" /><vertex x="20" y="0" z="20" />
+    <vertex x="20" y="20" z="20" /><vertex x="0" y="20" z="20" />`;
+  const boxTris = `
+    <triangle v1="0" v2="2" v3="1" /><triangle v1="0" v2="3" v3="2" />
+    <triangle v1="4" v2="5" v3="6" /><triangle v1="4" v2="6" v3="7" />
+    <triangle v1="0" v2="1" v3="5" /><triangle v1="0" v2="5" v3="4" />
+    <triangle v1="1" v2="2" v3="6" /><triangle v1="1" v2="6" v3="5" />
+    <triangle v1="2" v2="3" v3="7" /><triangle v1="2" v2="7" v3="6" />
+    <triangle v1="3" v2="0" v3="4" /><triangle v1="3" v2="4" v3="7" />`;
+  const rootMultiXml = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+  <resources>
+    <object id="10" type="model">
+      <components>
+        <component p:path="/3D/Objects/object_a.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0" />
+      </components>
+    </object>
+    <object id="20" type="model">
+      <components>
+        <component p:path="/3D/Objects/object_b.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 40 0 0" />
+      </components>
+    </object>
+  </resources>
+  <build>
+    <item objectid="10" />
+    <item objectid="20" />
+  </build>
+</model>`;
+  const subObjXml = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1" type="model"><mesh><vertices>${boxVerts20}</vertices><triangles>${boxTris}</triangles></mesh></object></resources>
+</model>`;
+  const multiSubBuf = zipSync({
+    '_rels/.rels': strToU8(relsXmlMulti),
+    '3D/3dmodel.model': strToU8(rootMultiXml),
+    '3D/Objects/object_a.model': strToU8(subObjXml),
+    '3D/Objects/object_b.model': strToU8(subObjXml)
+  }).buffer;
+  const multiSubGeo = parseModelArrayBuffer(multiSubBuf, 'collision_test.3mf');
+  const multiSubMetrics = calculateMeshMetrics(multiSubGeo);
+  assert.strictEqual(multiSubMetrics.triangles, 24, 'Both sub-models must be preserved without objectid="1" overwrite');
+  assert.ok(Math.abs(multiSubMetrics.width - 60) < 0.1, `Expected merged X span 60mm, got ${multiSubMetrics.width}`);
+  assert.ok(Math.abs(multiSubMetrics.depth - 20) < 0.1, `Expected Y span 20mm, got ${multiSubMetrics.depth}`);
+  assert.ok(Math.abs(multiSubMetrics.height - 20) < 0.1, `Expected Z height 20mm, got ${multiSubMetrics.height}`);
+
+  // ZIP magic bytes auto-detection when filename lacks .3mf extension
+  const misnamedGeo = parseModelArrayBuffer(mmBuf, 'misnamed_upload.stl');
+  const misnamedMetrics = calculateMeshMetrics(misnamedGeo);
+  assert.strictEqual(misnamedMetrics.triangles, 12);
+  assert.ok(Math.abs(misnamedMetrics.volumeCm3 - 8.0) < 0.01);
+
+  console.log('[PASS] 3MF & STL Model Loader (mm, cm scaling, Bambu Production Extension, duplicate objectid p:path, ZIP sniffing, binary STL)');
+
+  // Real multi-plate ElegooSlicer/OrcaSlicer .3mf + large STL slicing benchmark (if local sample files exist)
+  const sample3mfPath = 'C:\\Users\\USER\\Downloads\\@Yousef_Mejahid\\P1_Base1.3mf';
+  if (fs.existsSync(sample3mfPath)) {
+    const raw3mf = fs.readFileSync(sample3mfPath);
+    const p1Geo = parseModelArrayBuffer(raw3mf.buffer.slice(raw3mf.byteOffset, raw3mf.byteOffset + raw3mf.byteLength), 'P1_Base1.3mf');
+    assert.strictEqual(p1Geo.userData?.isMultiPlate, true, 'P1_Base1.3mf should be detected as multi-plate 3MF');
+    const p1Est = estimatePrintMetrics(p1Geo);
+    assert.strictEqual(p1Est.isMultiPlate, true);
+    assert.strictEqual(p1Est.fitsBed, true, 'Multi-plate items each fit within 256mm bed');
+    console.log(`[PASS] Real sample P1_Base1.3mf (plates=${p1Est.plateCount}, fitsBed=${p1Est.fitsBed}, weight=${p1Est.weightGrams}g)`);
+  }
+
+  const sampleStlPath = 'C:\\Users\\USER\\Downloads\\@Yousef_Mejahid\\P1_Base1.stl';
+  if (fs.existsSync(sampleStlPath)) {
+    const rawStl = fs.readFileSync(sampleStlPath);
+    const p1StlGeo = parseModelArrayBuffer(rawStl.buffer.slice(rawStl.byteOffset, rawStl.byteOffset + rawStl.byteLength), 'P1_Base1.stl');
+    const t0 = performance.now();
+    const sliced = sliceMesh(p1StlGeo, { layerHeight: 0.2, infillPercent: 15, nozzleSize: 0.4 });
+    const elapsedMs = performance.now() - t0;
+    assert.ok(Array.isArray(sliced?.toolpathLayers) && sliced.toolpathLayers.length > 0, 'sliceMesh should generate toolpath layers');
+    assert.ok(elapsedMs < 3000, `sliceMesh took ${elapsedMs.toFixed(0)}ms, expected < 3000ms`);
+    console.log(`[PASS] Real sample P1_Base1.stl sliceMesh benchmark (${sliced.toolpathLayers.length} layers in ${elapsedMs.toFixed(0)}ms)`);
+  }
 }
 
 console.log('\nAll unit tests passed successfully.');

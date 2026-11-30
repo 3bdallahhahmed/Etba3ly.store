@@ -701,19 +701,21 @@ export function extractLayerPlanarSegments(geometry, planeY) {
   return segments;
 }
 
-// Point in polygon test for scanline infill clipping
-function isPointInsideSegments(px, py, segments) {
-  let inside = false;
+// Extract horizontal scanline crossings across all segments once per Y-line (exact & O(segments))
+function collectScanlineCrossings(py, segments, outX) {
+  outX.length = 0;
   for (let i = 0; i < segments.length; i++) {
     const s = segments[i];
     const x1 = s[0].x, y1 = s[0].y;
     const x2 = s[1].x, y2 = s[1].y;
-
-    const intersect = ((y1 > py) !== (y2 > py)) &&
-      (px < (x2 - x1) * (py - y1) / (y2 - y1 + 1e-9) + x1);
-    if (intersect) inside = !inside;
+    if ((y1 > py) !== (y2 > py)) {
+      const ix = x1 + ((py - y1) * (x2 - x1)) / (y2 - y1 + 1e-12);
+      outX.push(ix);
+    }
   }
-  return inside;
+  if (outX.length > 1) {
+    outX.sort((a, b) => a - b);
+  }
 }
 
 // ============================================================================
@@ -765,8 +767,8 @@ export function estimatePrintMetrics(geometry, settings = {}) {
     ? ((lateralAreaMm2 * wallThicknessMm + flatAreaMm2 * avgSkinThicknessMm) / surfaceAreaMm2)
     : wallThicknessMm;
 
-  let shellRatio = 1.0;
-  let sparseInfillRatio = 0.0;
+  let shellRatio;
+  let sparseInfillRatio;
   // Gyroid infill pattern path factor (~1.04x due to sinusoidal 3D continuous path curvature)
   const gyroidPatternFactor = 1.04;
   const infillDensity = Math.max(0, Math.min(1.0, (infillPercent / 100.0) * gyroidPatternFactor));
@@ -910,11 +912,15 @@ export function estimatePrintMetrics(geometry, settings = {}) {
   const totalPrice = settings.deliveryMode === "shipping" ? quote.customerTotal : quotedPrice;
 
   // 7. Build Envelope Validation (256 x 256 x 256 mm)
-  const fitsBed = Boolean(
-    metrics.width <= printer.bed.x &&
-    metrics.depth <= printer.bed.y &&
-    metrics.height <= printer.bed.z
-  );
+  const isMultiPlate = Boolean(geometry?.userData?.isMultiPlate);
+  const plateCount = Number(geometry?.userData?.plateCount) || 1;
+  const fitsBed = geometry?.userData?.fitsBedOverride !== undefined
+    ? Boolean(geometry.userData.fitsBedOverride)
+    : Boolean(
+        metrics.width <= printer.bed.x &&
+        metrics.depth <= printer.bed.y &&
+        metrics.height <= printer.bed.z
+      );
 
   return {
     metrics,
@@ -942,6 +948,8 @@ export function estimatePrintMetrics(geometry, settings = {}) {
     extrusionWidth,
     infillPercent,
     fitsBed,
+    isMultiPlate,
+    plateCount,
     printerBed: printer.bed
   };
 }
@@ -962,46 +970,84 @@ export function sliceMesh(geometry, settings = {}) {
   const nozzleW = estimate.extrusionWidth || 0.42;
 
   const toolpathLayers = [];
+  const posAttr = geometry?.attributes?.position;
+  const layerBuckets = Array.from({ length: numLayers }, () => []);
+
+  // Pre-bucket each triangle into only the Y-layers it spans (O(triangles) instead of O(layers * triangles))
+  if (posAttr && numLayers > 0) {
+    for (let i = 0; i < posAttr.count; i += 3) {
+      const y1 = posAttr.getY(i);
+      const y2 = posAttr.getY(i + 1);
+      const y3 = posAttr.getY(i + 2);
+      const triMinY = Math.min(y1, y2, y3);
+      const triMaxY = Math.max(y1, y2, y3);
+
+      let lStart = triMinY <= firstLayerHeight ? 0 : Math.ceil((triMinY - firstLayerHeight) / layerHeight);
+      let lEnd = triMaxY < firstLayerHeight ? -1 : Math.floor((triMaxY - firstLayerHeight) / layerHeight);
+      if (lStart < 0) lStart = 0;
+      if (lEnd >= numLayers) lEnd = numLayers - 1;
+      for (let l = lStart; l <= lEnd; l++) {
+        layerBuckets[l].push(i);
+      }
+    }
+  }
+
+  const p1 = { x: 0, y: 0, z: 0 };
+  const p2 = { x: 0, y: 0, z: 0 };
+  const p3 = { x: 0, y: 0, z: 0 };
+  const scanCrossings = [];
 
   for (let l = 0; l < numLayers; l++) {
     const currentY = l === 0 ? firstLayerHeight : firstLayerHeight + (l * layerHeight);
     const isSolid = l < 4 || l >= numLayers - 5; // 4 bottom solid layers + 5 top solid layers
 
-    const planarSegments = extractLayerPlanarSegments(geometry, currentY);
+    const planarSegments = [];
+    if (posAttr) {
+      const bucket = layerBuckets[l];
+      for (let b = 0; b < bucket.length; b++) {
+        const idx = bucket[b];
+        p1.x = posAttr.getX(idx); p1.y = posAttr.getY(idx); p1.z = posAttr.getZ(idx);
+        p2.x = posAttr.getX(idx + 1); p2.y = posAttr.getY(idx + 1); p2.z = posAttr.getZ(idx + 1);
+        p3.x = posAttr.getX(idx + 2); p3.y = posAttr.getY(idx + 2); p3.z = posAttr.getZ(idx + 2);
+        const seg = intersectTriangleWithPlane(p1, p2, p3, currentY);
+        if (seg) planarSegments.push(seg);
+      }
+    }
 
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    planarSegments.forEach((seg) => {
-      minX = Math.min(minX, seg[0].x, seg[1].x);
-      maxX = Math.max(maxX, seg[0].x, seg[1].x);
-      minY = Math.min(minY, seg[0].y, seg[1].y);
-      maxY = Math.max(maxY, seg[0].y, seg[1].y);
-    });
+    for (let i = 0; i < planarSegments.length; i++) {
+      const seg = planarSegments[i];
+      if (seg[0].x < minX) minX = seg[0].x;
+      if (seg[1].x < minX) minX = seg[1].x;
+      if (seg[0].x > maxX) maxX = seg[0].x;
+      if (seg[1].x > maxX) maxX = seg[1].x;
+      if (seg[0].y < minY) minY = seg[0].y;
+      if (seg[1].y < minY) minY = seg[1].y;
+      if (seg[0].y > maxY) maxY = seg[0].y;
+      if (seg[1].y > maxY) maxY = seg[1].y;
+    }
 
     const hasGeometry = planarSegments.length > 0 && isFinite(minX);
-    const outerWallSegments = [];
+    const outerWallSegments = hasGeometry ? planarSegments.slice() : [];
     const innerWallSegments = [];
 
     if (hasGeometry) {
-      planarSegments.forEach((seg) => {
-        outerWallSegments.push(seg);
-      });
-
       for (let w = 1; w < wallCount; w++) {
         const offset = w * nozzleW;
-        planarSegments.forEach((seg) => {
+        for (let i = 0; i < planarSegments.length; i++) {
+          const seg = planarSegments[i];
           const dx = seg[1].x - seg[0].x;
           const dy = seg[1].y - seg[0].y;
           const len = Math.hypot(dx, dy);
           if (len > 0.1) {
             const nx = (-dy / len) * offset;
             const ny = (dx / len) * offset;
-            const inSeg = [
+            innerWallSegments.push([
               { x: seg[0].x + nx, y: seg[0].y + ny, z: currentY },
               { x: seg[1].x + nx, y: seg[1].y + ny, z: currentY }
-            ];
-            innerWallSegments.push(inSeg);
+            ]);
           }
-        });
+        }
       }
     }
 
@@ -1012,32 +1058,15 @@ export function sliceMesh(geometry, settings = {}) {
         : Math.max(nozzleW * 2, (nozzleW * 100) / Math.max(infillPercent, 5));
 
       for (let y = minY + nozzleW; y <= maxY - nozzleW; y += spacing) {
-        const lineStart = { x: minX + nozzleW, y };
-        const lineEnd = { x: maxX - nozzleW, y };
-        const span = lineEnd.x - lineStart.x;
-        const testPoints = Math.max(4, Math.ceil(span / 1.5));
-        let activeSegStart = null;
-
-        for (let s = 0; s <= testPoints; s++) {
-          const px = lineStart.x + (s / testPoints) * span;
-          const inside = isPointInsideSegments(px, y, planarSegments);
-
-          if (inside && !activeSegStart) {
-            activeSegStart = { x: px, y, z: currentY };
-          } else if (!inside && activeSegStart) {
-            const activeSegEnd = { x: px, y, z: currentY };
-            const dist = Math.hypot(activeSegEnd.x - activeSegStart.x, activeSegEnd.y - activeSegStart.y);
-            if (dist > 0.5) {
-              infillSegments.push([activeSegStart, activeSegEnd]);
-            }
-            activeSegStart = null;
-          }
-        }
-        if (activeSegStart) {
-          const activeSegEnd = { x: lineEnd.x, y, z: currentY };
-          const dist = Math.hypot(activeSegEnd.x - activeSegStart.x, activeSegEnd.y - activeSegStart.y);
-          if (dist > 0.5) {
-            infillSegments.push([activeSegStart, activeSegEnd]);
+        collectScanlineCrossings(y, planarSegments, scanCrossings);
+        for (let c = 0; c + 1 < scanCrossings.length; c += 2) {
+          const sx = scanCrossings[c] + nozzleW * 0.5;
+          const ex = scanCrossings[c + 1] - nozzleW * 0.5;
+          if (ex - sx > 0.5) {
+            infillSegments.push([
+              { x: sx, y, z: currentY },
+              { x: ex, y, z: currentY }
+            ]);
           }
         }
       }

@@ -607,11 +607,17 @@ export default function AdminDashboard({
   // Edit Order Details Modal
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [editingOrderData, setEditingOrderData] = useState(null);
-  const [editModalPriceError, setEditModalPriceError] = useState('');
+  const [editModalErrors, setEditModalErrors] = useState({ weightgrams: '', printhours: '', totalprice: '' });
   const [downloadingAllFiles, setDownloadingAllFiles] = useState(false);
 
   // Quick Add Order Modal
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
+  const [quickOrderErrors, setQuickOrderErrors] = useState({ weightGrams: '', printHours: '', customPrice: '' });
+  useEffect(() => {
+    if (!isQuickAddOpen) {
+      setQuickOrderErrors({ weightGrams: '', printHours: '', customPrice: '' });
+    }
+  }, [isQuickAddOpen]);
   const [quickOrder, setQuickOrder] = useState({
     name: '',
     phone: '',
@@ -753,10 +759,19 @@ export default function AdminDashboard({
 
     try {
       if (supabase) {
-        const { error } = await supabase.from('orders').update({
+        const fullUpdate = {
           totalprice: newPrice,
-          notes: updatedNotes
-        }).eq('id', order.id);
+          notes: updatedNotes,
+          deposit_required: newDeposit,
+          remaining_balance: newRemaining
+        };
+        let { error } = await supabase.from('orders').update(fullUpdate).eq('id', order.id);
+        if (error && (error.code === '42703' || /column|schema cache/i.test(error.message || ''))) {
+          ({ error } = await supabase.from('orders').update({
+            totalprice: newPrice,
+            notes: updatedNotes
+          }).eq('id', order.id));
+        }
         if (error) throw error;
       }
       addToast(`Price updated: ${newPrice.toFixed(2)} EGP`, 'success');
@@ -802,7 +817,6 @@ export default function AdminDashboard({
         } catch {
           const fallbackLink = document.createElement('a');
           fallbackLink.href = fileEntry.downloadUrl || fileEntry.url;
-          fallbackLink.target = '_blank';
           fallbackLink.rel = 'noreferrer';
           fallbackLink.download = fileEntry.rawFileName || `model_${i + 1}`;
           document.body.appendChild(fallbackLink);
@@ -821,7 +835,7 @@ export default function AdminDashboard({
 
   const handleOpenEditModal = (order) => {
     const q = getOrderQuality(order);
-    setEditModalPriceError('');
+    setEditModalErrors({ weightgrams: '', printhours: '', totalprice: '' });
     setEditingOrderData({
       id: order.id,
       name: order.name || '',
@@ -844,8 +858,9 @@ export default function AdminDashboard({
   const handleSaveOrderEdit = async (e) => {
     if (e) e.preventDefault();
     if (!editingOrderData) return;
-    if (editModalPriceError) {
-      addToast(editModalPriceError, 'error');
+    const firstEditError = editModalErrors.weightgrams || editModalErrors.printhours || editModalErrors.totalprice;
+    if (firstEditError) {
+      addToast(firstEditError, 'error');
       return;
     }
 
@@ -866,7 +881,7 @@ export default function AdminDashboard({
     const depositSync = setDepositAndBalanceInNotes(updatedNotes, resolvedPrice);
     updatedNotes = depositSync.notes;
 
-    const dbPayload = {
+    const basePayload = {
       name,
       phone,
       ordername,
@@ -875,12 +890,15 @@ export default function AdminDashboard({
       totalprice: depositSync.totalPrice,
       notes: updatedNotes
     };
+    const dbPayload = {
+      ...basePayload,
+      deposit_required: depositSync.deposit,
+      remaining_balance: depositSync.remaining
+    };
 
     const updatedState = {
       ...(currentOrder || {}),
       ...dbPayload,
-      deposit_required: depositSync.deposit,
-      remaining_balance: depositSync.remaining,
       printhours: Number(printhours) || 0,
       delivery_mode: delivery_mode || 'pickup'
     };
@@ -891,7 +909,10 @@ export default function AdminDashboard({
 
     try {
       if (supabase) {
-        const { error: updateErr } = await supabase.from('orders').update(dbPayload).eq('id', id);
+        let { error: updateErr } = await supabase.from('orders').update(dbPayload).eq('id', id);
+        if (updateErr && (updateErr.code === '42703' || /column|schema cache/i.test(updateErr.message || ''))) {
+          ({ error: updateErr } = await supabase.from('orders').update(basePayload).eq('id', id));
+        }
         if (updateErr) throw updateErr;
       }
       addToast('Order details updated', 'success');
@@ -1129,6 +1150,11 @@ export default function AdminDashboard({
 
   const handleCreateQuickOrder = async (e) => {
     e.preventDefault();
+    const firstQuickError = quickOrderErrors.weightGrams || quickOrderErrors.printHours || quickOrderErrors.customPrice;
+    if (firstQuickError) {
+      addToast(firstQuickError, 'error');
+      return;
+    }
     const w = Number(quickOrder.weightGrams) || 0;
     const h = Number(quickOrder.printHours) || 0.5;
     const cleanMatName = Object.values(materials).find(m => m.name.toLowerCase() === String(quickOrder.material || '').toLowerCase())?.name || quickOrder.material || 'PLA';
@@ -1166,7 +1192,7 @@ export default function AdminDashboard({
     const depositSync = setDepositAndBalanceInNotes(baseNotes, finalPrice);
     const enrichedNotes = depositSync.notes;
 
-    const dbPayload = {
+    const basePayload = {
       name: quickOrder.name || 'Direct Client',
       phone: quickOrder.phone || '01000000000',
       email: 'direct@etba3ly.store',
@@ -1180,14 +1206,17 @@ export default function AdminDashboard({
       tracking_code: trackingCode,
       createdat: new Date().toISOString()
     };
+    const dbPayload = {
+      ...basePayload,
+      deposit_required: depositSync.deposit,
+      remaining_balance: depositSync.remaining
+    };
 
     const newOrderState = {
       id: 'ETB-' + Date.now(),
       ...dbPayload,
       delivery_mode: delivery,
-      deposit_required: depositSync.deposit,
       deposit_paid: finalPrice,
-      remaining_balance: 0,
       printhours: h
     };
 
@@ -1208,7 +1237,10 @@ export default function AdminDashboard({
 
     try {
       if (supabase) {
-        const { error: insertErr } = await supabase.from('orders').insert([dbPayload]);
+        let { error: insertErr } = await supabase.from('orders').insert([dbPayload]);
+        if (insertErr && (insertErr.code === '42703' || /column|schema cache/i.test(insertErr.message || ''))) {
+          ({ error: insertErr } = await supabase.from('orders').insert([basePayload]));
+        }
         if (insertErr) throw insertErr;
       }
       addToast(`Order assigned to ${quickOrder.printer}`, 'success');
@@ -2866,8 +2898,8 @@ export default function AdminDashboard({
                     </label>
                     <MathNumberInput
                       precision={2}
-                      value={pricingSettings.micro_order_weight_threshold || 17}
-                      onValueChange={val => setPricingSettings({ ...pricingSettings, micro_order_weight_threshold: val || 17 })}
+                      value={pricingSettings.micro_order_weight_threshold ?? 17}
+                      onValueChange={val => setPricingSettings({ ...pricingSettings, micro_order_weight_threshold: val ?? 17 })}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
@@ -2881,8 +2913,8 @@ export default function AdminDashboard({
                     </label>
                     <MathNumberInput
                       precision={2}
-                      value={pricingSettings.micro_order_flat_price || 50}
-                      onValueChange={val => setPricingSettings({ ...pricingSettings, micro_order_flat_price: val || 50 })}
+                      value={pricingSettings.micro_order_flat_price ?? 50}
+                      onValueChange={val => setPricingSettings({ ...pricingSettings, micro_order_flat_price: val ?? 50 })}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
@@ -4228,9 +4260,16 @@ export default function AdminDashboard({
                 <MathNumberInput
                   precision={2}
                   value={editingOrderData.weightgrams}
-                  onValueChange={val => setEditingOrderData({ ...editingOrderData, weightgrams: val })}
+                  onValueChange={val => {
+                    setEditModalErrors(prev => ({ ...prev, weightgrams: '' }));
+                    setEditingOrderData({ ...editingOrderData, weightgrams: val });
+                  }}
+                  onInvalid={msg => setEditModalErrors(prev => ({ ...prev, weightgrams: msg }))}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
+                {editModalErrors.weightgrams && (
+                  <div style={{ fontSize: 11, color: '#ff3b30', marginTop: 4 }}>{editModalErrors.weightgrams}</div>
+                )}
               </div>
 
               <div>
@@ -4240,9 +4279,16 @@ export default function AdminDashboard({
                 <MathNumberInput
                   precision={2}
                   value={editingOrderData.printhours}
-                  onValueChange={val => setEditingOrderData({ ...editingOrderData, printhours: val })}
+                  onValueChange={val => {
+                    setEditModalErrors(prev => ({ ...prev, printhours: '' }));
+                    setEditingOrderData({ ...editingOrderData, printhours: val });
+                  }}
+                  onInvalid={msg => setEditModalErrors(prev => ({ ...prev, printhours: msg }))}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
+                {editModalErrors.printhours && (
+                  <div style={{ fontSize: 11, color: '#ff3b30', marginTop: 4 }}>{editModalErrors.printhours}</div>
+                )}
               </div>
             </div>
 
@@ -4255,14 +4301,14 @@ export default function AdminDashboard({
                   precision={2}
                   value={editingOrderData.totalprice}
                   onValueChange={val => {
-                    setEditModalPriceError('');
+                    setEditModalErrors(prev => ({ ...prev, totalprice: '' }));
                     setEditingOrderData({ ...editingOrderData, totalprice: val });
                   }}
-                  onInvalid={msg => setEditModalPriceError(msg)}
+                  onInvalid={msg => setEditModalErrors(prev => ({ ...prev, totalprice: msg }))}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
-                {editModalPriceError && (
-                  <div style={{ fontSize: 11, color: '#ff3b30', marginTop: 4 }}>{editModalPriceError}</div>
+                {editModalErrors.totalprice && (
+                  <div style={{ fontSize: 11, color: '#ff3b30', marginTop: 4 }}>{editModalErrors.totalprice}</div>
                 )}
               </div>
 
@@ -4432,9 +4478,16 @@ export default function AdminDashboard({
                 <MathNumberInput
                   precision={2}
                   value={quickOrder.weightGrams}
-                  onValueChange={val => setQuickOrder({ ...quickOrder, weightGrams: val })}
+                  onValueChange={val => {
+                    setQuickOrderErrors(prev => ({ ...prev, weightGrams: '' }));
+                    setQuickOrder({ ...quickOrder, weightGrams: val });
+                  }}
+                  onInvalid={msg => setQuickOrderErrors(prev => ({ ...prev, weightGrams: msg }))}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
+                {quickOrderErrors.weightGrams && (
+                  <div style={{ fontSize: 11, color: '#ff3b30', marginTop: 4 }}>{quickOrderErrors.weightGrams}</div>
+                )}
               </div>
             </div>
 
@@ -4446,9 +4499,16 @@ export default function AdminDashboard({
                 <MathNumberInput
                   precision={2}
                   value={quickOrder.printHours}
-                  onValueChange={val => setQuickOrder({ ...quickOrder, printHours: val })}
+                  onValueChange={val => {
+                    setQuickOrderErrors(prev => ({ ...prev, printHours: '' }));
+                    setQuickOrder({ ...quickOrder, printHours: val });
+                  }}
+                  onInvalid={msg => setQuickOrderErrors(prev => ({ ...prev, printHours: msg }))}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
+                {quickOrderErrors.printHours && (
+                  <div style={{ fontSize: 11, color: '#ff3b30', marginTop: 4 }}>{quickOrderErrors.printHours}</div>
+                )}
               </div>
 
               <div>
@@ -4461,9 +4521,16 @@ export default function AdminDashboard({
                   precision={2}
                   placeholder="Auto-calculated (e.g. 600 / 2)"
                   value={quickOrder.customPrice}
-                  onValueChange={val => setQuickOrder({ ...quickOrder, customPrice: val === '' ? '' : String(val) })}
+                  onValueChange={val => {
+                    setQuickOrderErrors(prev => ({ ...prev, customPrice: '' }));
+                    setQuickOrder({ ...quickOrder, customPrice: val === '' ? '' : String(val) });
+                  }}
+                  onInvalid={msg => setQuickOrderErrors(prev => ({ ...prev, customPrice: msg }))}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 />
+                {quickOrderErrors.customPrice && (
+                  <div style={{ fontSize: 11, color: '#ff3b30', marginTop: 4 }}>{quickOrderErrors.customPrice}</div>
+                )}
               </div>
             </div>
 

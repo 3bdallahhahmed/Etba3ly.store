@@ -61,6 +61,7 @@ const STLViewer = forwardRef(function STLViewer({
 
   const [loading, setLoading] = useState(false);
   const [loadingText, setLoadingText] = useState('Loading 3D model...');
+  const [loadError, setLoadError] = useState(null);
   const [viewMode, setViewMode] = useState('model'); // 'model' | 'toolpath'
   const [sliceData, setSliceData] = useState(null);
   const [liveMetrics, setLiveMetrics] = useState(null);
@@ -239,6 +240,7 @@ const STLViewer = forwardRef(function STLViewer({
 
     let cancelled = false;
     setLoading(true);
+    setLoadError(null);
     setLoadingText('Loading & orienting 3D model...');
 
     if (file instanceof File) {
@@ -250,7 +252,10 @@ const STLViewer = forwardRef(function STLViewer({
         })
         .catch((err) => {
           console.error('Error parsing 3D model:', err);
-          if (!cancelled) setLoading(false);
+          if (!cancelled) {
+            setLoadError(err?.message || 'Could not parse 3D model preview.');
+            setLoading(false);
+          }
         });
     } else if (typeof fileUrl === 'string' && fileUrl.trim()) {
       fetch(fileUrl)
@@ -265,7 +270,10 @@ const STLViewer = forwardRef(function STLViewer({
         })
         .catch((err) => {
           console.error('Error loading remote 3D model:', err);
-          if (!cancelled) setLoading(false);
+          if (!cancelled) {
+            setLoadError(err?.message || 'Could not load 3D model from URL.');
+            setLoading(false);
+          }
         });
     }
 
@@ -303,25 +311,39 @@ const STLViewer = forwardRef(function STLViewer({
     if (onMetricsChange) onMetricsChange(est);
   }, [infillPercent, materialKey, pricePerGram, layerHeight, nozzleSize, enableSupports, printerId]);
 
+  function disposeGroupResources(group) {
+    if (!group) return;
+    group.traverse((child) => {
+      if (child.geometry && typeof child.geometry.dispose === 'function') {
+        child.geometry.dispose();
+      }
+      if (child.material) {
+        if (Array.isArray(child.material)) {
+          child.material.forEach(m => m && typeof m.dispose === 'function' && m.dispose());
+        } else if (typeof child.material.dispose === 'function') {
+          child.material.dispose();
+        }
+      }
+    });
+    while (group.children.length > 0) {
+      group.remove(group.children[0]);
+    }
+  }
+
   // Clear 3D model
   function clearModel() {
-    if (modelGroupRef.current) {
-      while (modelGroupRef.current.children.length > 0) {
-        modelGroupRef.current.remove(modelGroupRef.current.children[0]);
-      }
-    }
+    disposeGroupResources(modelGroupRef.current);
     clearToolpaths();
+    if (geometryRef.current && typeof geometryRef.current.dispose === 'function') {
+      geometryRef.current.dispose();
+    }
     geometryRef.current = null;
     setSliceData(null);
     setLiveMetrics(null);
   }
 
   function clearToolpaths() {
-    if (toolpathGroupRef.current) {
-      while (toolpathGroupRef.current.children.length > 0) {
-        toolpathGroupRef.current.remove(toolpathGroupRef.current.children[0]);
-      }
-    }
+    disposeGroupResources(toolpathGroupRef.current);
   }
 
   // Apply geometry to scene
@@ -594,6 +616,14 @@ const STLViewer = forwardRef(function STLViewer({
         <div style={{ position: 'absolute', inset: 0, background: 'rgba(10, 12, 16, 0.8)', backdropFilter: 'blur(8px)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', zIndex: 10 }}>
           <div style={{ width: 32, height: 32, border: '3px solid rgba(255, 128, 0, 0.2)', borderTopColor: 'var(--accent)', borderRadius: '50%', animation: 'spin 0.8s linear infinite', marginBottom: 12 }} />
           <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>{loadingText}</span>
+        </div>
+      )}
+
+      {/* Parse / Load Error Overlay */}
+      {!loading && !isSlicing && loadError && (
+        <div role="alert" style={{ position: 'absolute', inset: 0, background: 'rgba(10, 12, 16, 0.85)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 20, textAlign: 'center', zIndex: 10 }}>
+          <span style={{ fontSize: 13, fontWeight: 700, color: '#ff6b6b', marginBottom: 6 }}>3D Preview Unavailable</span>
+          <span style={{ fontSize: 12, color: '#cbd5e1', maxWidth: 320 }}>{loadError}</span>
         </div>
       )}
 

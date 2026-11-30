@@ -27,8 +27,8 @@ export default function AdminSlicerModal({
   if (!isOpen || !order) return null;
 
   // Find primary 3D model URL (.stl or .3mf)
-  const fileUrls = (order.fileurl || '').split(',').map(u => u.trim()).filter(Boolean);
-  const stlUrl = fileUrls.find(u => /\.(stl|3mf)(\?|#|$)/i.test(u)) || fileUrls[0];
+  const fileUrls = String(order.fileurl || '').split(/[\r\n,]+/).map(u => u.trim()).filter(Boolean);
+  const stlUrl = fileUrls.find(u => /\.(stl|3mf)(\?|#|$)/i.test(u)) || null;
 
   function handleMetricsUpdate(data) {
     setMetrics(data);
@@ -98,18 +98,24 @@ export default function AdminSlicerModal({
         <div style={{ display: 'flex', flex: 1, overflow: 'hidden', flexWrap: 'wrap' }}>
           {/* Left: Prominent 3D Viewport */}
           <div style={{ flex: '1 1 620px', minHeight: 460, height: '100%', position: 'relative', background: '#0a0c10' }}>
-            <STLViewer
-              ref={viewerRef}
-              fileUrl={stlUrl}
-              infillPercent={infillPercent}
-              layerHeight={layerHeight}
-              nozzleSize={nozzleSize}
-              materialKey={order.material || 'pla'}
-              pricePerGram={pricePerGram}
-              onMetricsChange={handleMetricsUpdate}
-              showSlicerControls={true}
-              height="100%"
-            />
+            {stlUrl ? (
+              <STLViewer
+                ref={viewerRef}
+                fileUrl={stlUrl}
+                infillPercent={infillPercent}
+                layerHeight={layerHeight}
+                nozzleSize={nozzleSize}
+                materialKey={order.material || 'pla'}
+                pricePerGram={pricePerGram}
+                onMetricsChange={handleMetricsUpdate}
+                showSlicerControls={true}
+                height="100%"
+              />
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', padding: 24, color: 'var(--text-secondary)', textAlign: 'center', fontSize: 13 }}>
+                No directly previewable .stl or .3mf model attached to this order.
+              </div>
+            )}
           </div>
 
           {/* Right: Slicer Controls & Metrics */}
