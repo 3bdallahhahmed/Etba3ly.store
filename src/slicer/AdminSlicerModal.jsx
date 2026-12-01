@@ -4,6 +4,7 @@
 import React, { useState, useRef } from 'react';
 import STLViewer from './STLViewer.jsx';
 import { generateElegooGcode } from './slicerEngine.js';
+import MathNumberInput from '../components/MathNumberInput.jsx';
 
 export default function AdminSlicerModal({
   isOpen,
@@ -25,9 +26,9 @@ export default function AdminSlicerModal({
 
   if (!isOpen || !order) return null;
 
-  // Find STL URL
-  const fileUrls = (order.fileurl || '').split(',').filter(Boolean);
-  const stlUrl = fileUrls.find(u => u.toLowerCase().endsWith('.stl')) || fileUrls[0];
+  // Find primary 3D model URL (.stl or .3mf)
+  const fileUrls = String(order.fileurl || '').split(/[\r\n,]+/).map(u => u.trim()).filter(Boolean);
+  const stlUrl = fileUrls.find(u => /\.(stl|3mf)(\?|#|$)/i.test(u)) || null;
 
   function handleMetricsUpdate(data) {
     setMetrics(data);
@@ -97,18 +98,24 @@ export default function AdminSlicerModal({
         <div style={{ display: 'flex', flex: 1, overflow: 'hidden', flexWrap: 'wrap' }}>
           {/* Left: Prominent 3D Viewport */}
           <div style={{ flex: '1 1 620px', minHeight: 460, height: '100%', position: 'relative', background: '#0a0c10' }}>
-            <STLViewer
-              ref={viewerRef}
-              fileUrl={stlUrl}
-              infillPercent={infillPercent}
-              layerHeight={layerHeight}
-              nozzleSize={nozzleSize}
-              materialKey={order.material || 'pla'}
-              pricePerGram={pricePerGram}
-              onMetricsChange={handleMetricsUpdate}
-              showSlicerControls={true}
-              height="100%"
-            />
+            {stlUrl ? (
+              <STLViewer
+                ref={viewerRef}
+                fileUrl={stlUrl}
+                infillPercent={infillPercent}
+                layerHeight={layerHeight}
+                nozzleSize={nozzleSize}
+                materialKey={order.material || 'pla'}
+                pricePerGram={pricePerGram}
+                onMetricsChange={handleMetricsUpdate}
+                showSlicerControls={true}
+                height="100%"
+              />
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', padding: 24, color: 'var(--text-secondary)', textAlign: 'center', fontSize: 13 }}>
+                No directly previewable .stl or .3mf model attached to this order.
+              </div>
+            )}
           </div>
 
           {/* Right: Slicer Controls & Metrics */}
@@ -204,13 +211,15 @@ export default function AdminSlicerModal({
                     </button>
                   )}
                 </div>
-                <input
-                  type="number"
-                  step="0.5"
+                <MathNumberInput
+                  allowEmpty
+                  emptyValue=""
+                  precision={2}
                   value={customPrice !== '' ? customPrice : Number(autoPrice).toFixed(2)}
-                  onChange={(e) => setCustomPrice(e.target.value)}
-                  style={{ width: '100%', marginTop: 6, padding: '8px 12px', fontSize: 15, fontWeight: 800, color: 'var(--accent)' }}
-                  placeholder="Enter custom price"
+                  onValueChange={(val) => setCustomPrice(val === '' ? '' : String(val))}
+                  wrapperStyle={{ marginTop: 6 }}
+                  style={{ width: '100%', padding: '8px 12px', fontSize: 15, fontWeight: 800, color: 'var(--accent)' }}
+                  placeholder="Enter custom price or equation (e.g. 600 / 2)"
                 />
               </div>
 

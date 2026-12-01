@@ -135,6 +135,7 @@ export default function OrderFlow({
   onRemoveItem,
   onClearItems,
   fileError,
+  isParsingFiles = false,
   formErrors,
   setFormErrors,
   handlePhoneChange,
@@ -471,7 +472,7 @@ export default function OrderFlow({
                 id="orderFileInput"
                 type="file"
                 multiple
-                accept=".stl,.zip,.rar"
+                accept=".stl,.3mf,.zip,.rar"
                 onChange={(e) => {
                   handleFileChange(e);
                   e.target.value = "";
@@ -519,7 +520,7 @@ export default function OrderFlow({
                   </div>
                   <div className="order-dropzone-title">Drop your 3D files here</div>
                   <div className="order-dropzone-sub">
-                    Supports .STL, .ZIP, or .RAR — select multiple models at once
+                    Supports .STL, .3MF, .ZIP, or .RAR — select multiple models at once
                   </div>
                   <button
                     type="button"
@@ -566,7 +567,9 @@ export default function OrderFlow({
                               <span>
                                 {unitWeight.toFixed(1)} g each
                                 {item.quantity > 1 ? ` (${lineWeight.toFixed(1)} g total)` : ""}
-                                {dims ? ` · ${dims.width}×${dims.depth}×${dims.height} mm` : ""}
+                                {est.isMultiPlate
+                                  ? ` · ${est.plateCount} plates`
+                                  : (dims ? ` · ${dims.width}×${dims.depth}×${dims.height} mm` : "")}
                               </span>
                             ) : (
                               <span>{item.parseError ? "Workshop will verify size" : "Calculating..."}</span>
@@ -575,7 +578,7 @@ export default function OrderFlow({
                         </div>
 
                         <div className="order-part-controls">
-                          {item.kind === "stl" && (
+                          {(item.kind === "stl" || item.kind === "3mf") && item.geometry && (
                             <button
                               type="button"
                               className="order-icon-btn order-inspect-btn"
@@ -686,6 +689,12 @@ export default function OrderFlow({
               {(fileError || formErrors.file || formErrors.fileLink) && (
                 <div role="alert" className="order-inline-error">
                   {fileError || formErrors.file || formErrors.fileLink}
+                </div>
+              )}
+
+              {isParsingFiles && (
+                <div role="status" aria-live="polite" style={{ marginTop: 8, fontSize: 12.5, fontWeight: 600, color: "var(--accent)" }}>
+                  Processing 3D model geometry &amp; weight...
                 </div>
               )}
             </div>
@@ -905,9 +914,9 @@ export default function OrderFlow({
                           `${orderSummary.activeRate.toFixed(2)} EGP/g (${newOrder.material || "PLA"})`
                         )
                       ) : orderSummary.hasPendingQuoteItems ? (
-                        "Quoted after workshop inspects link/archive"
+                        "Quoted after workshop inspects model/archive"
                       ) : (
-                        "Upload an STL to see instant pricing"
+                        "Upload an STL or 3MF to see instant pricing"
                       )}
                     </div>
                   </div>

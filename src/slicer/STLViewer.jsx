@@ -4,7 +4,7 @@
 import React, { useRef, useEffect, useState, useImperativeHandle, forwardRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { parseModelArrayBuffer } from './modelLoader.js';
 import {
   PRINTER_PROFILES,
   autoOrientForPrinting,
@@ -61,6 +61,7 @@ const STLViewer = forwardRef(function STLViewer({
 
   const [loading, setLoading] = useState(false);
   const [loadingText, setLoadingText] = useState('Loading 3D model...');
+  const [loadError, setLoadError] = useState(null);
   const [viewMode, setViewMode] = useState('model'); // 'model' | 'toolpath'
   const [sliceData, setSliceData] = useState(null);
   const [liveMetrics, setLiveMetrics] = useState(null);
@@ -230,43 +231,55 @@ const STLViewer = forwardRef(function STLViewer({
     };
   }, [height]);
 
-  // Load and Parse STL File
+  // Load and Parse STL / 3MF File
   useEffect(() => {
     if (!file && !fileUrl) {
       clearModel();
       return;
     }
 
+    let cancelled = false;
     setLoading(true);
-    setLoadingText('Loading & orienting STL...');
-
-    const loader = new STLLoader();
+    setLoadError(null);
+    setLoadingText('Loading & orienting 3D model...');
 
     if (file instanceof File) {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        try {
-          const geo = loader.parse(e.target.result);
+      file.arrayBuffer()
+        .then((buffer) => {
+          if (cancelled) return;
+          const geo = parseModelArrayBuffer(buffer, file.name);
           applyGeometry(geo);
-        } catch (err) {
-          console.error('Error parsing STL:', err);
-          setLoading(false);
-        }
-      };
-      reader.readAsArrayBuffer(file);
+        })
+        .catch((err) => {
+          console.error('Error parsing 3D model:', err);
+          if (!cancelled) {
+            setLoadError(err?.message || 'Could not parse 3D model preview.');
+            setLoading(false);
+          }
+        });
     } else if (typeof fileUrl === 'string' && fileUrl.trim()) {
-      loader.load(
-        fileUrl,
-        (geo) => {
+      fetch(fileUrl)
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.arrayBuffer();
+        })
+        .then((buffer) => {
+          if (cancelled) return;
+          const geo = parseModelArrayBuffer(buffer, fileUrl);
           applyGeometry(geo);
-        },
-        undefined,
-        (err) => {
-          console.error('Error loading remote STL:', err);
-          setLoading(false);
-        }
-      );
+        })
+        .catch((err) => {
+          console.error('Error loading remote 3D model:', err);
+          if (!cancelled) {
+            setLoadError(err?.message || 'Could not load 3D model from URL.');
+            setLoading(false);
+          }
+        });
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [file, fileUrl]);
 
   // Update mesh color when color prop changes
@@ -298,25 +311,39 @@ const STLViewer = forwardRef(function STLViewer({
     if (onMetricsChange) onMetricsChange(est);
   }, [infillPercent, materialKey, pricePerGram, layerHeight, nozzleSize, enableSupports, printerId]);
 
+  function disposeGroupResources(group) {
+    if (!group) return;
+    group.traverse((child) => {
+      if (child.geometry && typeof child.geometry.dispose === 'function') {
+        child.geometry.dispose();
+      }
+      if (child.material) {
+        if (Array.isArray(child.material)) {
+          child.material.forEach(m => m && typeof m.dispose === 'function' && m.dispose());
+        } else if (typeof child.material.dispose === 'function') {
+          child.material.dispose();
+        }
+      }
+    });
+    while (group.children.length > 0) {
+      group.remove(group.children[0]);
+    }
+  }
+
   // Clear 3D model
   function clearModel() {
-    if (modelGroupRef.current) {
-      while (modelGroupRef.current.children.length > 0) {
-        modelGroupRef.current.remove(modelGroupRef.current.children[0]);
-      }
-    }
+    disposeGroupResources(modelGroupRef.current);
     clearToolpaths();
+    if (geometryRef.current && typeof geometryRef.current.dispose === 'function') {
+      geometryRef.current.dispose();
+    }
     geometryRef.current = null;
     setSliceData(null);
     setLiveMetrics(null);
   }
 
   function clearToolpaths() {
-    if (toolpathGroupRef.current) {
-      while (toolpathGroupRef.current.children.length > 0) {
-        toolpathGroupRef.current.remove(toolpathGroupRef.current.children[0]);
-      }
-    }
+    disposeGroupResources(toolpathGroupRef.current);
   }
 
   // Apply geometry to scene
@@ -589,6 +616,14 @@ const STLViewer = forwardRef(function STLViewer({
         <div style={{ position: 'absolute', inset: 0, background: 'rgba(10, 12, 16, 0.8)', backdropFilter: 'blur(8px)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', zIndex: 10 }}>
           <div style={{ width: 32, height: 32, border: '3px solid rgba(255, 128, 0, 0.2)', borderTopColor: 'var(--accent)', borderRadius: '50%', animation: 'spin 0.8s linear infinite', marginBottom: 12 }} />
           <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>{loadingText}</span>
+        </div>
+      )}
+
+      {/* Parse / Load Error Overlay */}
+      {!loading && !isSlicing && loadError && (
+        <div role="alert" style={{ position: 'absolute', inset: 0, background: 'rgba(10, 12, 16, 0.85)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 20, textAlign: 'center', zIndex: 10 }}>
+          <span style={{ fontSize: 13, fontWeight: 700, color: '#ff6b6b', marginBottom: 6 }}>3D Preview Unavailable</span>
+          <span style={{ fontSize: 12, color: '#cbd5e1', maxWidth: 320 }}>{loadError}</span>
         </div>
       )}
 

@@ -17,7 +17,7 @@ import { Environment, Float, Html, useProgress, useGLTF, useEnvironment } from "
 import * as THREE from "three";
 import STLViewer from "./slicer/STLViewer.jsx";
 import { estimatePrintMetrics } from "./slicer/slicerEngine.js";
-import { parseAndOrientStlFile, renderStlThumbnail } from "./slicer/stlThumbnail.js";
+import { parseAndOrientModelFile, renderStlThumbnail } from "./slicer/stlThumbnail.js";
 import GalleryStudioUploader from "./utils/GalleryStudioUploader.jsx";
 import { processPartImageFile } from "./utils/partImageProcessor.js";
 import { upscaleImageFile } from "./utils/imageUpscaler.js";
@@ -244,115 +244,6 @@ function getPlatformFromUrl(str) {
   return { name: "Web Link", color: "#FF8000" };
 }
 
-function AdminOrderCardFooter({ order, config, onUpdateWeight, onUpdatePrice }) {
-  const rate = parseFloat(config.price_per_gram) || 0;
-
-  const getComputedPrice = (w, p) => {
-    if (p !== null && p !== undefined && !isNaN(Number(p))) {
-      return Number(p).toFixed(2);
-    }
-    const weightNum = parseFloat(w) || 0;
-    return (weightNum * rate).toFixed(2);
-  };
-
-  const [weightVal, setWeightVal] = useState(
-    order.weightgrams !== null && order.weightgrams !== undefined ? String(order.weightgrams) : ""
-  );
-  const [priceVal, setPriceVal] = useState(getComputedPrice(order.weightgrams, order.totalprice));
-  const [isManualPrice, setIsManualPrice] = useState(false);
-
-  useEffect(() => {
-    setWeightVal(order.weightgrams !== null && order.weightgrams !== undefined ? String(order.weightgrams) : "");
-    setPriceVal(getComputedPrice(order.weightgrams, order.totalprice));
-    setIsManualPrice(false);
-  }, [order.id, order.weightgrams, order.totalprice, config.price_per_gram]);
-
-  const handleWeightChange = (e) => {
-    const val = e.target.value;
-    setWeightVal(val);
-    const w = parseFloat(val) || 0;
-    const newAutoPrice = (w * rate).toFixed(2);
-    setPriceVal(newAutoPrice);
-    setIsManualPrice(false);
-  };
-
-  const commitWeight = () => {
-    const w = parseFloat(weightVal) || 0;
-    const p = parseFloat(priceVal) || (w * rate);
-    onUpdateWeight(order.id, w, p);
-  };
-
-  const handlePriceChange = (e) => {
-    setPriceVal(e.target.value);
-    setIsManualPrice(true);
-  };
-
-  const commitPrice = () => {
-    const p = parseFloat(priceVal);
-    if (!isNaN(p)) {
-      onUpdatePrice(order.id, Math.max(0, p));
-    }
-  };
-
-  return (
-    <div className="admin-order-footer" style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-        <label style={{ margin: 0, whiteSpace: "nowrap", fontSize: 12 }}>Weight (g)</label>
-        <input
-          type="number"
-          step="0.1"
-          min="0"
-          value={weightVal}
-          placeholder="0"
-          onChange={handleWeightChange}
-          onBlur={commitWeight}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.currentTarget.blur();
-              commitWeight();
-            }
-          }}
-          style={{ width: 85, padding: "6px 10px", fontSize: 13 }}
-          title="Change weight in grams - price updates automatically"
-        />
-      </div>
-      <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-        Rate: <strong style={{ color: "var(--text-primary)" }}>{config.price_per_gram} EGP/g</strong>
-      </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, marginLeft: "auto" }}>
-        <label style={{ margin: 0, whiteSpace: "nowrap", fontSize: 12, color: "var(--accent)", fontWeight: 700 }}>
-          Price (EGP)
-        </label>
-        <input
-          type="number"
-          step="0.5"
-          min="0"
-          value={priceVal}
-          placeholder="0.00"
-          onChange={handlePriceChange}
-          onBlur={commitPrice}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.currentTarget.blur();
-              commitPrice();
-            }
-          }}
-          style={{
-            width: 110,
-            padding: "6px 10px",
-            fontSize: 14,
-            fontWeight: 900,
-            color: isManualPrice ? "#60a5fa" : "var(--accent)",
-            borderColor: isManualPrice ? "rgba(96, 165, 250, 0.4)" : undefined,
-            textAlign: "right"
-          }}
-          title={isManualPrice ? "Custom manual price override" : "Calculated automatically from weight x rate"}
-        />
-      </div>
-    </div>
-  );
-}
-
 // ---------------------------------------------------------
 // Archive (.zip & .rar) & STL validation helpers
 // ---------------------------------------------------------
@@ -371,6 +262,10 @@ function inspectArchiveBuffer(buffer) {
   }
 
   const stlFiles = [];
+  const isModelEntry = (name) => {
+    const lower = String(name || "").toLowerCase();
+    return lower.endsWith(".stl") || lower.endsWith(".3mf");
+  };
 
   // Method 1: Local file headers and central directory parsing for ZIP
   if (isZip) {
@@ -383,7 +278,7 @@ function inspectArchiveBuffer(buffer) {
         if (nameStart + nameLen <= bytes.length) {
           const nameBytes = bytes.slice(nameStart, nameStart + nameLen);
           const name = new TextDecoder().decode(nameBytes);
-          if (name.toLowerCase().endsWith(".stl") && !stlFiles.includes(name)) {
+          if (isModelEntry(name) && !stlFiles.includes(name)) {
             stlFiles.push(name);
           }
         }
@@ -396,7 +291,7 @@ function inspectArchiveBuffer(buffer) {
         if (nameStart + nameLen <= bytes.length) {
           const nameBytes = bytes.slice(nameStart, nameStart + nameLen);
           const name = new TextDecoder().decode(nameBytes);
-          if (name.toLowerCase().endsWith(".stl") && !stlFiles.includes(name)) {
+          if (isModelEntry(name) && !stlFiles.includes(name)) {
             stlFiles.push(name);
           }
         }
@@ -407,15 +302,15 @@ function inspectArchiveBuffer(buffer) {
     }
   }
 
-  // Method 2: Comprehensive string scan across buffer for any .stl file references (covers RAR4, RAR5, and ZIP central directories)
+  // Method 2: Comprehensive string scan across buffer for any .stl or .3mf file references (covers RAR4, RAR5, and ZIP central directories)
   if (stlFiles.length === 0) {
     const text = new TextDecoder("latin1").decode(bytes);
-    const matches = text.match(/[a-zA-Z0-9_\-\.\s\/\\]+\.stl\b/gi) || [];
+    const matches = text.match(/[a-zA-Z0-9_\-\.\s\/\\]+\.(?:stl|3mf)(?!\.)/gi) || [];
     for (const match of matches) {
       const clean = match.trim().replace(/^[\x00-\x1F]+/, "");
-      if (clean.toLowerCase().endsWith(".stl") && clean.length >= 5 && !clean.includes("\n") && !clean.includes("\r")) {
+      if (isModelEntry(clean) && clean.length >= 5 && !clean.includes("\n") && !clean.includes("\r")) {
         const baseName = clean.split(/[\/\\]/).pop();
-        if (baseName && baseName.toLowerCase().endsWith(".stl") && !stlFiles.includes(baseName)) {
+        if (baseName && isModelEntry(baseName) && !stlFiles.includes(baseName)) {
           stlFiles.push(baseName);
         }
       }
@@ -448,7 +343,7 @@ async function inspectArchiveForStl(file) {
       }
     }
 
-    return { hasStl: false, type: startCheck.type || (file.name.toLowerCase().endsWith(".rar") ? "rar" : "zip"), error: "No .stl models found in archive." };
+    return { hasStl: false, type: startCheck.type || (file.name.toLowerCase().endsWith(".rar") ? "rar" : "zip"), error: "No .stl or .3mf models found in archive." };
   } catch (err) {
     console.warn("Archive inspection error:", err);
     return { hasStl: true, fallback: true };
@@ -1148,6 +1043,7 @@ export default function App() {
   }, []);
   const [newOrder, setNewOrder] = useState({ name: savedUserInfo.name || "", phone: savedUserInfo.phone || "", email: savedUserInfo.email || "", orderName: "", material: "", color: "", notes: "", fileName: "", fileLink: "" });
   const [fileError, setFileError] = useState("");
+  const [isParsingFiles, setIsParsingFiles] = useState(false);
   const [formErrors, setFormErrors] = useState({});
   const [orderItems, setOrderItems] = useState([]);
   const [preUploadedFile, setPreUploadedFile] = useState(null);
@@ -1201,7 +1097,7 @@ export default function App() {
 
   const itemEstimates = useMemo(() => {
     return orderItems.map((item) => {
-      if (item.kind !== "stl" || !item.geometry) {
+      if ((item.kind !== "stl" && item.kind !== "3mf") || !item.geometry) {
         return { id: item.id, estimate: null };
       }
       const estimate = estimatePrintMetrics(item.geometry, {
@@ -1223,6 +1119,7 @@ export default function App() {
     let totalModelSeconds = 0;
     let stlCount = 0;
     let archiveCount = 0;
+    let unparsedModelCount = 0;
     let firstDims = null;
 
     orderItems.forEach((item, idx) => {
@@ -1245,6 +1142,8 @@ export default function App() {
         if (!firstDims && est.metrics) {
           firstDims = est.metrics;
         }
+      } else {
+        unparsedModelCount += 1;
       }
     });
 
@@ -1275,7 +1174,7 @@ export default function App() {
       estimatedTotal,
       depositRequired,
       remainingBalance,
-      hasPendingQuoteItems: archiveCount > 0 || hasLink,
+      hasPendingQuoteItems: archiveCount > 0 || unparsedModelCount > 0 || hasLink,
       firstDims
     };
   }, [orderItems, itemEstimates, enableSupports, config.micro_order_weight_threshold, config.micro_order_flat_price, activeOrderRate, newOrder.fileLink]);
@@ -1289,7 +1188,7 @@ export default function App() {
       setOrderItems((prev) => {
         let changed = false;
         const next = prev.map((item) => {
-          if (item.kind !== "stl" || !item.geometry || item.thumbColor === activeColor) {
+          if ((item.kind !== "stl" && item.kind !== "3mf") || !item.geometry || item.thumbColor === activeColor) {
             return item;
           }
           const nextThumb = renderStlThumbnail(item.geometry, activeColor);
@@ -1305,7 +1204,6 @@ export default function App() {
     };
   }, [newOrder.color, orderItems.length]);
   const [copiedTrackingCode, setCopiedTrackingCode] = useState(false);
-  const [adminSlicerOrder, setAdminSlicerOrder] = useState(null);
   const [moonrakerOrder, setMoonrakerOrder] = useState(null);
   const [moonrakerGcode, setMoonrakerGcode] = useState("");
   const [fleetLogs, setFleetLogs] = useState(() => {
@@ -1923,106 +1821,113 @@ export default function App() {
     if (files.length === 0) return;
     const invalid = files.filter(f => {
       const name = f.name.toLowerCase();
-      return !name.endsWith(".stl") && !name.endsWith(".zip") && !name.endsWith(".rar");
+      return !name.endsWith(".stl") && !name.endsWith(".3mf") && !name.endsWith(".zip") && !name.endsWith(".rar");
     });
     if (invalid.length > 0) {
-      setFileError("Only .stl, .zip, or .rar files accepted.");
+      setFileError("Only .stl, .3mf, .zip, or .rar files accepted.");
       return;
     }
 
-    // Validate archives contain STL files before appending
-    for (const file of files) {
-      const lower = file.name.toLowerCase();
-      if (lower.endsWith(".zip") || lower.endsWith(".rar")) {
-        const inspection = await inspectArchiveForStl(file);
-        if (!inspection.hasStl) {
-          setFileError(`No .stl 3D model files found inside archive "${file.name}". Please ensure your archive contains at least one .stl file.`);
-          return;
+    // Validate archives contain STL or 3MF files before appending
+    setIsParsingFiles(true);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 16));
+      for (const file of files) {
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith(".zip") || lower.endsWith(".rar")) {
+          const inspection = await inspectArchiveForStl(file);
+          if (!inspection.hasStl) {
+            setFileError(`No .stl or .3mf 3D model files found inside archive "${file.name}". Please ensure your archive contains at least one .stl or .3mf file.`);
+            return;
+          }
         }
       }
-    }
 
-    const activeColor = newOrder.color || "Orange";
-    const parsedEntries = [];
-    for (const file of files) {
-      const lower = file.name.toLowerCase();
-      if (lower.endsWith(".stl")) {
-        try {
-          const geometry = await parseAndOrientStlFile(file);
-          const thumbnail = renderStlThumbnail(geometry, activeColor);
+      const activeColor = newOrder.color || "Orange";
+      const parsedEntries = [];
+      for (const file of files) {
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith(".stl") || lower.endsWith(".3mf")) {
+          const modelKind = lower.endsWith(".3mf") ? "3mf" : "stl";
+          try {
+            const geometry = await parseAndOrientModelFile(file);
+            const thumbnail = renderStlThumbnail(geometry, activeColor);
+            parsedEntries.push({
+              id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              file,
+              name: file.name,
+              size: file.size,
+              kind: modelKind,
+              quantity: 1,
+              geometry,
+              thumbnail,
+              thumbColor: activeColor,
+              parseError: null
+            });
+          } catch (err) {
+            console.warn("3D model parse warning:", err);
+            parsedEntries.push({
+              id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              file,
+              name: file.name,
+              size: file.size,
+              kind: modelKind,
+              quantity: 1,
+              geometry: null,
+              thumbnail: null,
+              thumbColor: activeColor,
+              parseError: `Could not parse ${modelKind.toUpperCase()} preview`
+            });
+          }
+        } else {
           parsedEntries.push({
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             file,
             name: file.name,
             size: file.size,
-            kind: "stl",
-            quantity: 1,
-            geometry,
-            thumbnail,
-            thumbColor: activeColor,
-            parseError: null
-          });
-        } catch (err) {
-          console.warn("STL parse warning:", err);
-          parsedEntries.push({
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            file,
-            name: file.name,
-            size: file.size,
-            kind: "stl",
+            kind: "archive",
             quantity: 1,
             geometry: null,
             thumbnail: null,
             thumbColor: activeColor,
-            parseError: "Could not parse STL preview"
+            parseError: null
           });
         }
-      } else {
-        parsedEntries.push({
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          file,
-          name: file.name,
-          size: file.size,
-          kind: "archive",
-          quantity: 1,
-          geometry: null,
-          thumbnail: null,
-          thumbColor: activeColor,
-          parseError: null
-        });
       }
-    }
 
-    let incrementedName = null;
-    setOrderItems((prev) => {
-      const next = [...prev];
-      parsedEntries.forEach((entry) => {
-        const existingIdx = next.findIndex(
-          (item) => item.name === entry.name && item.size === entry.size
-        );
-        if (existingIdx >= 0) {
-          next[existingIdx] = {
-            ...next[existingIdx],
-            quantity: next[existingIdx].quantity + 1
-          };
-          incrementedName = entry.name;
-        } else {
-          next.push(entry);
-        }
+      let incrementedName = null;
+      setOrderItems((prev) => {
+        const next = [...prev];
+        parsedEntries.forEach((entry) => {
+          const existingIdx = next.findIndex(
+            (item) => item.name === entry.name && item.size === entry.size
+          );
+          if (existingIdx >= 0) {
+            next[existingIdx] = {
+              ...next[existingIdx],
+              quantity: next[existingIdx].quantity + 1
+            };
+            incrementedName = entry.name;
+          } else {
+            next.push(entry);
+          }
+        });
+        return next;
       });
-      return next;
-    });
 
-    if (incrementedName) {
-      addToast(`Increased quantity for ${incrementedName}`, "info");
+      if (incrementedName) {
+        addToast(`Increased quantity for ${incrementedName}`, "info");
+      }
+
+      setFileError("");
+      setFormErrors((prev) => ({ ...prev, file: null }));
+      setNewOrder((p) => ({
+        ...p,
+        fileName: [...orderItems.map((i) => i.name), ...files.map((f) => f.name)].join(", ")
+      }));
+    } finally {
+      setIsParsingFiles(false);
     }
-
-    setFileError("");
-    setFormErrors((prev) => ({ ...prev, file: null }));
-    setNewOrder((p) => ({
-      ...p,
-      fileName: [...orderItems.map((i) => i.name), ...files.map((f) => f.name)].join(", ")
-    }));
   }
 
   useEffect(() => {
@@ -2122,7 +2027,7 @@ export default function App() {
     const hasLink = Boolean(cleanLink);
 
     if (!hasFiles && !hasLink) {
-      errors.file = "Please upload a 3D file (.stl, .zip, .rar) or share a model link.";
+      errors.file = "Please upload a 3D file (.stl, .3mf, .zip, .rar) or share a model link.";
     }
     if (hasLink && !isValidUrl(cleanLink)) {
       errors.fileLink = "Please enter a valid URL (e.g. https://www.printables.com/model/...)";
@@ -2150,7 +2055,7 @@ export default function App() {
 
       for (let i = 0; i < orderItems.length; i++) {
         const file = orderItems[i].file;
-        const fileName = `${Date.now()}-${file.name.replace(/[^a-zA-Z0-9.\-_]/g, "_")}`;
+        const fileName = `${Date.now()}-${i}-${file.name.replace(/[^a-zA-Z0-9.\-_]/g, "_")}`;
 
         await uploadFileWithProgress(file, fileName, (filePercent, fileLoaded) => {
           const currentTotal = uploadedBytesSoFar + fileLoaded;
@@ -2252,7 +2157,8 @@ export default function App() {
             const est = itemEstimates[idx]?.estimate;
             const unitW = est ? Number(est.totalWeightGrams ?? est.weightGrams ?? 0) : 0;
             const lineW = Math.round(unitW * it.quantity * 100) / 100;
-            return `${it.name} x${it.quantity}${lineW > 0 ? ` (${lineW}g)` : ""}`;
+            const safeName = String(it.name || 'model').replace(/\[/g, '(').replace(/\]/g, ')').replace(/\|/g, '-');
+            return `${safeName} x${it.quantity}${lineW > 0 ? ` (${lineW}g)` : ""}`;
           }).join(" | ")}]`
         : null;
 
@@ -2937,7 +2843,7 @@ export default function App() {
           // Find the order to get its file URLs
           const order = orders.find(o => o.id === id);
           if (order && order.fileurl) {
-            const fileUrls = order.fileurl.split(',').filter(Boolean);
+            const fileUrls = order.fileurl.split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean);
             for (const url of fileUrls) {
               if (url.includes('/storage/v1/object/public/stl-files/')) {
                 const parts = url.split('/storage/v1/object/public/stl-files/');
@@ -3276,6 +3182,7 @@ export default function App() {
             onRemoveItem={handleRemoveItem}
             onClearItems={handleClearItems}
             fileError={fileError}
+            isParsingFiles={isParsingFiles}
             formErrors={formErrors}
             setFormErrors={setFormErrors}
             handlePhoneChange={handlePhoneChange}

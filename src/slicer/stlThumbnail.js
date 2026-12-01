@@ -1,9 +1,9 @@
 // src/slicer/stlThumbnail.js
-// Lightweight offscreen Three.js 2D screenshot thumbnail generator & STL parser
+// Lightweight offscreen Three.js 2D screenshot thumbnail generator & STL/3MF parser
 import * as THREE from 'three';
-import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { autoOrientForPrinting } from './slicerEngine.js';
 import { resolveColorHex } from './STLViewer.jsx';
+import { parseModelArrayBuffer } from './modelLoader.js';
 
 let sharedRenderer = null;
 
@@ -31,17 +31,12 @@ function getThumbnailRenderer(size = 112) {
 }
 
 /**
- * Parses an STL File once, auto-orients it flat on the build bed (y = 0),
+ * Parses an STL or 3MF File once, auto-orients it flat on the build bed (y = 0),
  * centers X/Z at (0, 0), and computes normals & bounding box.
  */
-export async function parseAndOrientStlFile(file) {
+export async function parseAndOrientModelFile(file) {
   const buffer = await file.arrayBuffer();
-  const loader = new STLLoader();
-  const geometry = loader.parse(buffer);
-
-  if (!geometry || !geometry.attributes?.position || geometry.attributes.position.count < 3) {
-    throw new Error('STL file contains no valid 3D geometry.');
-  }
+  const geometry = parseModelArrayBuffer(buffer, file?.name || '');
 
   geometry.computeVertexNormals();
   autoOrientForPrinting(geometry);
@@ -58,6 +53,8 @@ export async function parseAndOrientStlFile(file) {
 
   return geometry;
 }
+
+export const parseAndOrientStlFile = parseAndOrientModelFile;
 
 /**
  * Renders a compact 2D PNG screenshot of an oriented THREE.BufferGeometry
