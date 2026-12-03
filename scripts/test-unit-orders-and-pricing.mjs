@@ -5,6 +5,10 @@ import {
   DEFAULT_MATERIAL_RATES,
   normalizeMaterialKey
 } from '../src/utils/pricingEngine.js';
+import {
+  getCleanCustomerNotes,
+  setCustomerNotesInNotes
+} from '../src/utils/orderNotes.js';
 
 console.log('Running Comprehensive Unit & Regression Tests...\n');
 
@@ -301,6 +305,43 @@ console.log('Running Comprehensive Unit & Regression Tests...\n');
   assert.strictEqual(enriched3, null, 'Already tagged order must be skipped');
 
   console.log('[PASS] Safe Database Backfill: Enrichment logic & idempotency verified');
+}
+
+// 8. Customer Note Extraction & Tag-Safe Editing
+{
+  const taggedOrder = {
+    notes: '[PRINTER:CC Abdalla] Need 0.15mm clearance on inner hole\nPickup after 4 PM [PARTS:gear.stl x2 (32.5g)] [QTY:2] [PROFILE:standard] [TIER:standard] [QUALITY:standard] [LAYER:0.20mm] [INFILL:20%] [SUPPORTS:yes] [MODEL_G:30.00] [SUPPORT_G:2.50] [TOTAL_G:32.50] [DIM:40x40x20mm] [DELIVERY:pickup] [DEPOSIT:60] [BALANCE:60] [HOURS:1.5] [PAYMENT:partial:60]'
+  };
+
+  assert.strictEqual(
+    getCleanCustomerNotes(taggedOrder),
+    'Need 0.15mm clearance on inner hole\nPickup after 4 PM',
+    'Customer note must be extracted cleanly with newlines preserved and all system tags stripped'
+  );
+
+  assert.strictEqual(
+    getCleanCustomerNotes('[PARTS:cube.stl x1] [QTY:1] [PROFILE:economy] [DELIVERY:pickup]'),
+    '',
+    'Orders without a customer note must return empty string'
+  );
+
+  assert.strictEqual(
+    getCleanCustomerNotes('Keep [10mm] wall thickness [Assigned Hardware: CC Mazen] [Mode: pickup | Deposit: 50 EGP]'),
+    'Keep [10mm] wall thickness',
+    'Non-system brackets in customer text must be preserved while legacy tags are stripped'
+  );
+
+  const edited = setCustomerNotesInNotes(taggedOrder.notes, 'Updated note: use matte black');
+  assert.strictEqual(getCleanCustomerNotes(edited), 'Updated note: use matte black');
+  assert.ok(edited.includes('[PRINTER:CC Abdalla]'), 'Printer tag must be preserved on note edit');
+  assert.ok(edited.includes('[PARTS:gear.stl x2 (32.5g)]'), 'Parts tag must be preserved on note edit');
+  assert.ok(edited.includes('[PAYMENT:partial:60]'), 'Payment tag must be preserved on note edit');
+
+  const cleared = setCustomerNotesInNotes(taggedOrder.notes, '   ');
+  assert.strictEqual(getCleanCustomerNotes(cleared), '');
+  assert.ok(cleared.includes('[PRINTER:CC Abdalla]'), 'System tags must remain intact when note is cleared');
+
+  console.log('[PASS] Customer Notes: Extraction and tag-preserving updates verified');
 }
 
 console.log('\nALL UNIT AND REGRESSION TESTS COMPLETED SUCCESSFULLY.');
