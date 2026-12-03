@@ -17,6 +17,7 @@ import { DEVICE_TELEMETRY_SETUP_SQL } from '../utils/printerCloudSync';
 import MathNumberInput from './MathNumberInput';
 import { evaluateMathExpression } from '../utils/mathExpression';
 import { parseOrderFiles } from '../utils/orderFiles';
+import { getCleanCustomerNotes, setCustomerNotesInNotes } from '../utils/orderNotes';
 
 // ─────────────────────────────────────────────────────────────
 // Minimalist Apple HIG Icons (1.5px Stroke, SVG Monochrome)
@@ -628,7 +629,8 @@ export default function AdminDashboard({
     printer: 'CC Abdalla',
     tier: 'standard',
     customPrice: '',
-    deliveryMode: 'pickup'
+    deliveryMode: 'pickup',
+    notes: ''
   });
 
   // Apple Email Template Preview Modal
@@ -850,7 +852,8 @@ export default function AdminDashboard({
       tier: q.tier,
       layerHeight: q.layerHeight,
       infill: q.infill,
-      supports: q.supports
+      supports: q.supports,
+      customerNotes: getCleanCustomerNotes(order)
     });
     setIsEditModalOpen(true);
   };
@@ -864,7 +867,7 @@ export default function AdminDashboard({
       return;
     }
 
-    const { id, name, phone, ordername, material, weightgrams, printhours, totalprice, delivery_mode, printer, tier, layerHeight, infill, supports } = editingOrderData;
+    const { id, name, phone, ordername, material, weightgrams, printhours, totalprice, delivery_mode, printer, tier, layerHeight, infill, supports, customerNotes } = editingOrderData;
     const priceEval = evaluateMathExpression(totalprice, { precision: 2 });
     const resolvedPrice = priceEval.ok ? priceEval.value : Math.max(0, Number(totalprice) || 0);
 
@@ -879,7 +882,7 @@ export default function AdminDashboard({
       .trim();
     updatedNotes = `${updatedNotes} [DELIVERY:${delivery_mode || 'pickup'}] [HOURS:${printhours || 1}]`.trim();
     const depositSync = setDepositAndBalanceInNotes(updatedNotes, resolvedPrice);
-    updatedNotes = depositSync.notes;
+    updatedNotes = setCustomerNotesInNotes(depositSync.notes, customerNotes);
 
     const basePayload = {
       name,
@@ -1190,7 +1193,7 @@ export default function AdminDashboard({
     });
     const baseNotes = `${withQualityNotes} [DELIVERY:${delivery}] [HOURS:${h}]`.trim();
     const depositSync = setDepositAndBalanceInNotes(baseNotes, finalPrice);
-    const enrichedNotes = depositSync.notes;
+    const enrichedNotes = setCustomerNotesInNotes(depositSync.notes, quickOrder.notes);
 
     const basePayload = {
       name: quickOrder.name || 'Direct Client',
@@ -1231,8 +1234,10 @@ export default function AdminDashboard({
       printHours: 1.5,
       material: 'pla',
       printer: 'CC Abdalla',
+      tier: 'standard',
       customPrice: '',
-      deliveryMode: 'pickup'
+      deliveryMode: 'pickup',
+      notes: ''
     });
 
     try {
@@ -1477,6 +1482,7 @@ export default function AdminDashboard({
           (o.ordername || '').toLowerCase().includes(q) ||
           (o.phone || '').includes(q) ||
           (o.tracking_code || '').toLowerCase().includes(q) ||
+          getCleanCustomerNotes(o).toLowerCase().includes(q) ||
           String(o.id || '').toLowerCase().includes(q)
         );
       }
@@ -1933,6 +1939,7 @@ export default function AdminDashboard({
                     const price = Number(order.totalprice) || 0;
                     const paymentInfo = getOrderPaymentInfo(order);
                     const qualityInfo = getOrderQuality(order);
+                    const customerNote = getCleanCustomerNotes(order);
 
                     let statusColor = theme.textSecondary;
                     if (order.status === 'approved') statusColor = '#06b6d4';
@@ -1995,6 +2002,29 @@ export default function AdminDashboard({
                             {order.material || 'PLA'} · {weight}g · {qualityInfo.infill}% infill
                           </span>
                         </div>
+
+                        {customerNote && (
+                          <div
+                            title={customerNote}
+                            style={{
+                              fontSize: 11.5,
+                              lineHeight: 1.4,
+                              color: theme.text,
+                              background: isAppleDark ? 'rgba(255, 159, 10, 0.1)' : 'rgba(255, 149, 0, 0.08)',
+                              border: `1px solid ${isAppleDark ? 'rgba(255, 159, 10, 0.25)' : 'rgba(255, 149, 0, 0.22)'}`,
+                              borderRadius: 8,
+                              padding: '6px 9px',
+                              display: '-webkit-box',
+                              WebkitLineClamp: 2,
+                              WebkitBoxOrient: 'vertical',
+                              overflow: 'hidden',
+                              wordBreak: 'break-word'
+                            }}
+                          >
+                            <span style={{ fontWeight: 700, color: theme.statusOrange, marginRight: 5 }}>Note:</span>
+                            {customerNote}
+                          </div>
+                        )}
 
                         {/* Footer: Device & Price & Payment */}
                         <div style={{
@@ -2084,6 +2114,7 @@ export default function AdminDashboard({
                         const price = Number(order.totalprice) || 0;
                         const paymentInfo = getOrderPaymentInfo(order);
                         const qualityInfo = getOrderQuality(order);
+                        const customerNote = getCleanCustomerNotes(order);
 
                         let statusColor = theme.textSecondary;
                         if (order.status === 'approved') statusColor = '#06b6d4';
@@ -2108,6 +2139,29 @@ export default function AdminDashboard({
                               <div style={{ fontSize: 12, color: theme.textSecondary, marginTop: 2 }}>
                                 {order.name || 'Client'} · {order.tracking_code || `#${String(order.id).slice(0, 6)}`}
                               </div>
+                              {customerNote && (
+                                <div
+                                  title={customerNote}
+                                  style={{
+                                    marginTop: 6,
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 5,
+                                    maxWidth: 280,
+                                    padding: '3px 8px',
+                                    borderRadius: 6,
+                                    background: isAppleDark ? 'rgba(255, 159, 10, 0.1)' : 'rgba(255, 149, 0, 0.08)',
+                                    border: `1px solid ${isAppleDark ? 'rgba(255, 159, 10, 0.25)' : 'rgba(255, 149, 0, 0.22)'}`,
+                                    fontSize: 11,
+                                    color: theme.text
+                                  }}
+                                >
+                                  <span style={{ fontWeight: 700, color: theme.statusOrange, flexShrink: 0 }}>Note</span>
+                                  <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                    {customerNote}
+                                  </span>
+                                </div>
+                              )}
                             </td>
 
                             {/* Specifications & Quality */}
@@ -3661,6 +3715,39 @@ export default function AdminDashboard({
                     </div>
 
                     {(() => {
+                      const customerNote = getCleanCustomerNotes(selectedOrder);
+                      return (
+                        <div style={{ marginTop: 4, paddingTop: 12, borderTop: `1px solid ${theme.borderSubtle}`, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <span style={{ fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                              Customer Note
+                            </span>
+                            {!customerNote && (
+                              <span style={{ fontSize: 12, color: theme.textMuted }}>None</span>
+                            )}
+                          </div>
+                          {customerNote && (
+                            <div
+                              style={{
+                                padding: '10px 12px',
+                                borderRadius: 10,
+                                background: isAppleDark ? 'rgba(255, 159, 10, 0.1)' : 'rgba(255, 149, 0, 0.08)',
+                                border: `1px solid ${isAppleDark ? 'rgba(255, 159, 10, 0.28)' : 'rgba(255, 149, 0, 0.25)'}`,
+                                color: theme.text,
+                                fontSize: 13,
+                                lineHeight: 1.5,
+                                whiteSpace: 'pre-wrap',
+                                wordBreak: 'break-word'
+                              }}
+                            >
+                              {customerNote}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {(() => {
                       const { files: orderFiles, downloadableFiles } = parseOrderFiles(selectedOrder.fileurl, selectedOrder.notes);
                       if (orderFiles.length === 0) return null;
 
@@ -4327,6 +4414,19 @@ export default function AdminDashboard({
               </div>
             </div>
 
+            <div>
+              <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
+                Customer Note
+              </label>
+              <textarea
+                rows={3}
+                placeholder="Customer tolerances, fit notes, pickup instructions..."
+                value={editingOrderData.customerNotes || ''}
+                onChange={e => setEditingOrderData({ ...editingOrderData, customerNotes: e.target.value })}
+                style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13, resize: 'vertical', fontFamily: 'inherit' }}
+              />
+            </div>
+
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
               <button
                 type="button"
@@ -4532,6 +4632,19 @@ export default function AdminDashboard({
                   <div style={{ fontSize: 11, color: '#ff3b30', marginTop: 4 }}>{quickOrderErrors.customPrice}</div>
                 )}
               </div>
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
+                Customer / Job Note (Optional)
+              </label>
+              <textarea
+                rows={2}
+                placeholder="Tolerances, special instructions, or pickup note..."
+                value={quickOrder.notes || ''}
+                onChange={e => setQuickOrder({ ...quickOrder, notes: e.target.value })}
+                style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13, resize: 'vertical', fontFamily: 'inherit' }}
+              />
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>

@@ -21,6 +21,7 @@ import { parseAndOrientModelFile, renderStlThumbnail } from "./slicer/stlThumbna
 import GalleryStudioUploader from "./utils/GalleryStudioUploader.jsx";
 import { processPartImageFile } from "./utils/partImageProcessor.js";
 import { upscaleImageFile } from "./utils/imageUpscaler.js";
+import { getCleanCustomerNotes } from "./utils/orderNotes.js";
 
 function getAssetPath(file) {
   const clean = (file || "").replace(/^\/+/, "");
@@ -198,12 +199,7 @@ function setOrderPaymentInNotes(notes, status, paidAmount = 0) {
 }
 
 function getCleanNotes(notes) {
-  if (!notes) return "";
-  return notes
-    .replace(/^\[PRINTER:[^\]]+\]\s*/, "")
-    .replace(/^\[PROFILE:[^\]]+\]\s*/, "")
-    .replace(/\[PAYMENT:[^\]]+\]/gi, "")
-    .trim();
+  return getCleanCustomerNotes(notes);
 }
 
 // ---------------------------------------------------------
@@ -2308,6 +2304,7 @@ export default function App() {
     const supportsMatch = notesStr.match(/\[SUPPORTS:([^\]]+)\]/i);
     const supports = supportsMatch ? supportsMatch[1].trim().toLowerCase() !== "no" : true;
     const tierLabel = tier === "economy" ? "Economy (Draft 0.28mm)" : tier === "professional" ? "Professional (Fine 0.12mm)" : tier === "custom" ? `Custom (${layer}, ${infill})` : "Standard (0.20mm)";
+    const customerNote = getCleanCustomerNotes(order);
 
     // 1. Send confirmation & invoice email + cloud Telegram alert via backend edge function
     triggerOrderEmail("INSERT", order);
@@ -2325,6 +2322,7 @@ export default function App() {
         `Quality Profile: ${tierLabel} | Infill: ${infill} | Supports: ${supports ? "Yes" : "No"}\n` +
         `Weight: ${weight}\n` +
         `Total: ${total}\n\n` +
+        (customerNote ? `Customer Note:\n${customerNote}\n\n` : '') +
         (order.fileurl ? `Model / File Link:\n${order.fileurl}\n\n` : '') +
         `Live Tracking:\n${trackUrl}`;
       try {
@@ -2356,6 +2354,9 @@ export default function App() {
         { name: "Tracking Code", value: trackingCode, inline: true },
         { name: "Track Order", value: `[Open Tracking](${trackUrl})`, inline: true }
       ];
+      if (customerNote) {
+        discordFields.push({ name: "Customer Note", value: customerNote.slice(0, 1000), inline: false });
+      }
       if (order.fileurl) {
         discordFields.push({ name: "Model / File Link", value: String(order.fileurl).slice(0, 1000), inline: false });
       }
@@ -2389,7 +2390,8 @@ export default function App() {
           `Material: ${material} (${color})\n` +
           `Quality: ${tierLabel} (${infill} infill)\n` +
           `Weight: ${weight}\n` +
-          `Total: ${total}`;
+          `Total: ${total}` +
+          (customerNote ? `\nNote: ${customerNote}` : '');
         const botUrl = `https://api.callmebot.com/whatsapp.php?phone=${intlAdminPhone}&text=${encodeURIComponent(alertMsg)}&apikey=${encodeURIComponent(config.whatsapp_api_key.trim())}`;
         fetch(botUrl, { mode: "no-cors" }).catch(e => console.warn("CallMeBot alert dispatch warning:", e));
       }
@@ -2907,12 +2909,14 @@ export default function App() {
   function isValidEgyptPhone(phone) { return /^01[0125]\d{8}$/.test(phone.replace(/[\s\-()]/g, "")); }
 
   function exportCSV() {
+    const escCsv = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
     const csvContent = "data:text/csv;charset=utf-8," 
-      + "ID,Name,Email,Phone,Order Name,Status,Material,Color,Weight,Total Price,Payment Status,Paid Amount,Tracking Code,Created At\n"
+      + "ID,Name,Email,Phone,Order Name,Status,Material,Color,Weight,Total Price,Payment Status,Paid Amount,Notes,Tracking Code,Created At\n"
       + getSortedOrders().map(o => {
           const finalP = o.totalprice !== null && o.totalprice !== undefined ? o.totalprice : ((o.weightgrams || 0) * (config.price_per_gram || 0));
           const pay = getOrderPaymentInfo(o);
-          return `"${o.id}","${o.name || ''}","${o.email || ''}","${o.phone || ''}","${o.ordername || ''}","${o.status}","${o.material || ''}","${o.color || ''}",${o.weightgrams || 0},${finalP},"${pay.status.toUpperCase()}",${pay.paidAmount.toFixed(2)},"${o.tracking_code || ''}","${o.createdat}"`;
+          const customerNote = getCleanCustomerNotes(o);
+          return `${escCsv(o.id)},${escCsv(o.name)},${escCsv(o.email)},${escCsv(o.phone)},${escCsv(o.ordername)},${escCsv(o.status)},${escCsv(o.material)},${escCsv(o.color)},${o.weightgrams || 0},${finalP},${escCsv(pay.status.toUpperCase())},${pay.paidAmount.toFixed(2)},${escCsv(customerNote)},${escCsv(o.tracking_code)},${escCsv(o.createdat)}`;
         }).join("\n");
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement("a");
