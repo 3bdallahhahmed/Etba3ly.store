@@ -1,22 +1,146 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import STORE_PRODUCTS from "../data/storeProducts";
+import STORE_PRODUCTS, { STORE_COLORS } from "../data/storeProducts";
 import ProductArt from "./ProductArt";
 import { buildWhatsAppUrl } from "../utils/whatsapp";
 import "./store.css";
 
 const formatPrice = (value) => `${Number(value || 0).toLocaleString("en-US")} EGP`;
 
-function ProductMedia({ product, resolveAsset, large = false }) {
-  const [broken, setBroken] = useState(false);
-  if (product.image && !broken) {
-    const src = /^https?:\/\//.test(product.image) ? product.image : resolveAsset(product.image);
-    return <img src={src} alt={product.name} loading="lazy" onError={() => setBroken(true)} />;
+/** Colors a product offers, as {name, hex}. The first is the default. */
+function productColors(product) {
+  if (!Array.isArray(product.colors) || product.colors.length === 0) return STORE_COLORS;
+  const list = product.colors
+    .map((n) => STORE_COLORS.find((c) => c.name.toLowerCase() === String(n).toLowerCase()))
+    .filter(Boolean);
+  return list.length ? list : STORE_COLORS;
+}
+
+/** Placeholder views used when a product has no photos yet. */
+const ART_VIEWS = [
+  { label: "Front", transform: "none" },
+  { label: "Angle", transform: "rotate(-16deg) scale(0.92)" },
+  { label: "Detail", transform: "scale(1.7) translateY(8%)" },
+];
+
+/** Slides for a product in a given color. Each slide is {kind, src?, tint, label}. */
+function buildSlides(product, color, resolveAsset) {
+  const resolve = (p) => (/^https?:\/\//.test(p) ? p : resolveAsset(p));
+  const byColor = product.imagesByColor && product.imagesByColor[color.name];
+  if (Array.isArray(byColor) && byColor.length) {
+    return byColor.map((p, i) => ({ kind: "img", src: resolve(p), tint: false, label: `Photo ${i + 1}` }));
   }
-  return <ProductArt art={product.art} size={large ? 150 : 110} />;
+  if (Array.isArray(product.images) && product.images.length) {
+    return product.images.map((p, i) => ({ kind: "img", src: resolve(p), tint: true, label: `Photo ${i + 1}` }));
+  }
+  return ART_VIEWS.map((v) => ({ kind: "art", transform: v.transform, label: v.label }));
+}
+
+/** One slide, recolored to the chosen color. */
+function Slide({ slide, product, color, large }) {
+  const [broken, setBroken] = useState(false);
+  if (slide.kind === "img" && !broken) {
+    const mask = `url("${slide.src}")`;
+    return (
+      <div className="store-tint">
+        <img src={slide.src} alt={`${product.name} in ${color.name}, ${slide.label}`} loading="lazy" draggable="false" onError={() => setBroken(true)} />
+        {slide.tint && (
+          <div
+            className="store-tint-layer"
+            aria-hidden="true"
+            style={{ backgroundColor: color.hex, WebkitMaskImage: mask, maskImage: mask }}
+          />
+        )}
+      </div>
+    );
+  }
+  return (
+    <div className="store-art-view" style={{ transform: slide.transform || "none" }} role="img" aria-label={`${product.name} in ${color.name}, ${slide.label}`}>
+      <ProductArt art={product.art} size={large ? 170 : 110} color={color.hex} />
+    </div>
+  );
+}
+
+const Chevron = ({ dir }) => (
+  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {dir === "left" ? <path d="M15 6l-6 6 6 6" /> : <path d="M9 6l6 6-6 6" />}
+  </svg>
+);
+
+/** Swipeable gallery: native scroll-snap for touch, arrows and dots for mouse. */
+function Carousel({ slides, product, color }) {
+  const trackRef = useRef(null);
+  const [index, setIndex] = useState(0);
+
+  const goTo = useCallback((i) => {
+    const el = trackRef.current;
+    if (!el) return;
+    const next = Math.max(0, Math.min(slides.length - 1, i));
+    el.scrollTo({ left: next * el.clientWidth, behavior: "smooth" });
+  }, [slides.length]);
+
+  const onScroll = () => {
+    const el = trackRef.current;
+    if (!el || !el.clientWidth) return;
+    setIndex(Math.round(el.scrollLeft / el.clientWidth));
+  };
+
+  const onKeyDown = (e) => {
+    if (e.key === "ArrowLeft") { e.preventDefault(); goTo(index - 1); }
+    if (e.key === "ArrowRight") { e.preventDefault(); goTo(index + 1); }
+  };
+
+  return (
+    <div className="store-carousel" aria-roledescription="carousel" aria-label={`${product.name} photos`}>
+      <div className="store-carousel-track" ref={trackRef} onScroll={onScroll} tabIndex={0} onKeyDown={onKeyDown}>
+        {slides.map((s, i) => (
+          <div className="store-carousel-slide" key={i} aria-roledescription="slide" aria-label={`${i + 1} of ${slides.length}`}>
+            <Slide slide={s} product={product} color={color} large />
+          </div>
+        ))}
+      </div>
+      {slides.length > 1 && (
+        <>
+          <button type="button" className="store-carousel-arrow left" onClick={() => goTo(index - 1)} disabled={index === 0} aria-label="Previous photo"><Chevron dir="left" /></button>
+          <button type="button" className="store-carousel-arrow right" onClick={() => goTo(index + 1)} disabled={index === slides.length - 1} aria-label="Next photo"><Chevron dir="right" /></button>
+          <div className="store-carousel-dots">
+            {slides.map((s, i) => (
+              <button type="button" key={i} className={i === index ? "active" : ""} onClick={() => goTo(i)} aria-label={`Show ${s.label}`} aria-current={i === index} />
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function ColorPicker({ colors, value, onChange }) {
+  return (
+    <div className="store-colors">
+      <div className="store-colors-label">Color <strong>{value.name}</strong></div>
+      <div className="store-swatches" role="radiogroup" aria-label="Color">
+        {colors.map((c) => (
+          <button
+            key={c.name}
+            type="button"
+            role="radio"
+            aria-checked={c.name === value.name}
+            aria-label={c.name}
+            title={c.name}
+            className={`store-swatch ${c.name === value.name ? "selected" : ""}`}
+            onClick={() => onChange(c)}
+          >
+            <span style={{ background: c.hex }} />
+          </button>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 function ProductModal({ product, onClose, whatsappNumber, resolveAsset }) {
+  const colors = useMemo(() => productColors(product), [product]);
+  const [color, setColor] = useState(colors[0]);
   const [qty, setQty] = useState(1);
   const [values, setValues] = useState({});
   const [touched, setTouched] = useState(false);
@@ -24,9 +148,15 @@ function ProductModal({ product, onClose, whatsappNumber, resolveAsset }) {
   useEffect(() => {
     const onKey = (e) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
   }, [onClose]);
 
+  const slides = useMemo(() => buildSlides(product, color, resolveAsset), [product, color, resolveAsset]);
   const options = product.options || [];
   const missing = options.filter((o) => o.required && !String(values[o.key] || "").trim());
   const total = product.price * qty;
@@ -34,6 +164,7 @@ function ProductModal({ product, onClose, whatsappNumber, resolveAsset }) {
   const message = [
     "Hello Etba3ly! I'd like to order from the store:",
     `${product.name} x${qty} (${formatPrice(product.price)} each)`,
+    `Color: ${color.name}`,
     ...options
       .filter((o) => String(values[o.key] || "").trim())
       .map((o) => `${o.label}: ${String(values[o.key]).trim()}`),
@@ -53,9 +184,14 @@ function ProductModal({ product, onClose, whatsappNumber, resolveAsset }) {
         <button className="store-modal-close" onClick={onClose} aria-label="Close">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
         </button>
-        <div className="store-modal-media"><ProductMedia product={product} resolveAsset={resolveAsset} large /></div>
+
+        <Carousel key={product.id} slides={slides} product={product} color={color} />
+
         <h2 id="store-modal-title">{product.name}</h2>
+        <div className="store-modal-price">{formatPrice(product.price)}</div>
         <p>{product.description}</p>
+
+        <ColorPicker colors={colors} value={color} onChange={setColor} />
 
         {options.map((o) => {
           const invalid = touched && o.required && !String(values[o.key] || "").trim();
@@ -114,13 +250,14 @@ function ProductModal({ product, onClose, whatsappNumber, resolveAsset }) {
 export default function StoreView({ onGoHome, onCustomOrder, whatsappNumber, resolveAsset = (p) => p, products = STORE_PRODUCTS }) {
   const [active, setActive] = useState(null);
   const items = useMemo(() => products.filter((p) => p && p.id && p.name), [products]);
+  const close = useCallback(() => setActive(null), []);
 
   return (
     <section className="store-section animate-in">
       <div className="store-header">
         <div className="eyebrow-tag">READY-MADE STORE</div>
         <h1>Shop Ready Designs</h1>
-        <p>Tested prints at fixed prices. Pick one, add your details, and order in a tap.</p>
+        <p>Tested prints at fixed prices. Pick one, choose a color, and order in a tap.</p>
         <div className="store-header-actions">
           <a href="/home" className="btn btn-glass" onClick={(e) => { e.preventDefault(); onGoHome(); }}>Back to Home</a>
           <a href="/order" className="btn btn-glass" onClick={(e) => { e.preventDefault(); onCustomOrder(); }}>Need something custom?</a>
@@ -128,25 +265,33 @@ export default function StoreView({ onGoHome, onCustomOrder, whatsappNumber, res
       </div>
 
       <div className="store-grid">
-        {items.map((p) => (
-          <button key={p.id} type="button" className="store-card" onClick={() => setActive(p)} aria-label={`${p.name}, ${formatPrice(p.price)}`}>
-            <div className="store-card-media">
-              <ProductMedia product={p} resolveAsset={resolveAsset} />
-              {p.badge && <span className="store-badge">{p.badge}</span>}
-            </div>
-            <div className="store-card-body">
-              <h4>{p.name}</h4>
-              <span className="store-price">{formatPrice(p.price)}</span>
-            </div>
-          </button>
-        ))}
+        {items.map((p) => {
+          const colors = productColors(p);
+          const first = buildSlides(p, colors[0], resolveAsset)[0];
+          return (
+            <button key={p.id} type="button" className="store-card" onClick={() => setActive(p)} aria-label={`${p.name}, ${formatPrice(p.price)}`}>
+              <div className="store-card-media">
+                <Slide slide={first} product={p} color={colors[0]} />
+                {p.badge && <span className="store-badge">{p.badge}</span>}
+              </div>
+              <div className="store-card-body">
+                <h4>{p.name}</h4>
+                <div className="store-card-dots" aria-hidden="true">
+                  {colors.slice(0, 6).map((c) => <span key={c.name} style={{ background: c.hex }} />)}
+                  {colors.length > 6 && <em>+{colors.length - 6}</em>}
+                </div>
+                <span className="store-price">{formatPrice(p.price)}</span>
+              </div>
+            </button>
+          );
+        })}
       </div>
 
       {active && (
         <ProductModal
           key={active.id}
           product={active}
-          onClose={() => setActive(null)}
+          onClose={close}
           whatsappNumber={whatsappNumber}
           resolveAsset={resolveAsset}
         />
