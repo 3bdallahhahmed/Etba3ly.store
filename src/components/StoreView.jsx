@@ -7,13 +7,27 @@ import "./store.css";
 
 const formatPrice = (value) => `${Number(value || 0).toLocaleString("en-US")} EGP`;
 
-/** Colors a product offers, as {name, hex}. The first is the default. */
+/** Colors (or styles) a product offers, as {name, hex, hex2?, price?}. The first is the default. */
 function productColors(product) {
   if (!Array.isArray(product.colors) || product.colors.length === 0) return STORE_COLORS;
   const list = product.colors
-    .map((n) => STORE_COLORS.find((c) => c.name.toLowerCase() === String(n).toLowerCase()))
+    .map((n) => (n && typeof n === "object" && n.name)
+      ? n
+      : STORE_COLORS.find((c) => c.name.toLowerCase() === String(n).toLowerCase()))
     .filter(Boolean);
   return list.length ? list : STORE_COLORS;
+}
+
+const priceFor = (product, color) => (color && Number.isFinite(color.price) ? color.price : product.price);
+
+const SPOTIFY_RE = /^(https?:\/\/)?(open\.spotify\.com\/(intl-[a-z]+\/)?track\/[A-Za-z0-9]+|spotify\.link\/[A-Za-z0-9]+)/i;
+
+/** Returns an error message for an option value, or "" when it is fine. */
+function optionError(o, value) {
+  const v = String(value || "").trim();
+  if (o.required && !v) return "This field is required.";
+  if (o.type === "spotify" && v && !SPOTIFY_RE.test(v)) return "Paste a Spotify song link.";
+  return "";
 }
 
 /** Placeholder views used when a product has no photos yet. */
@@ -56,7 +70,7 @@ function Slide({ slide, product, color, large }) {
   }
   return (
     <div className="store-art-view" style={{ transform: slide.transform || "none" }} role="img" aria-label={`${product.name} in ${color.name}, ${slide.label}`}>
-      <ProductArt art={product.art} size={large ? 170 : 110} color={color.hex} />
+      <ProductArt art={product.art} size={large ? 170 : 110} color={color.hex} color2={color.hex2} />
     </div>
   );
 }
@@ -114,11 +128,11 @@ function Carousel({ slides, product, color }) {
   );
 }
 
-function ColorPicker({ colors, value, onChange }) {
+function ColorPicker({ colors, value, onChange, label = "Color" }) {
   return (
     <div className="store-colors">
-      <div className="store-colors-label">Color <strong>{value.name}</strong></div>
-      <div className="store-swatches" role="radiogroup" aria-label="Color">
+      <div className="store-colors-label">{label} <strong>{value.name}</strong></div>
+      <div className="store-swatches" role="radiogroup" aria-label={label}>
         {colors.map((c) => (
           <button
             key={c.name}
@@ -130,7 +144,7 @@ function ColorPicker({ colors, value, onChange }) {
             className={`store-swatch ${c.name === value.name ? "selected" : ""}`}
             onClick={() => onChange(c)}
           >
-            <span style={{ background: c.hex }} />
+            <span style={{ background: c.hex2 ? `linear-gradient(180deg, ${c.hex} 0 50%, ${c.hex2} 50% 100%)` : c.hex }} />
           </button>
         ))}
       </div>
@@ -158,21 +172,23 @@ function ProductModal({ product, onClose, whatsappNumber, resolveAsset }) {
 
   const slides = useMemo(() => buildSlides(product, color, resolveAsset), [product, color, resolveAsset]);
   const options = product.options || [];
-  const missing = options.filter((o) => o.required && !String(values[o.key] || "").trim());
-  const total = product.price * qty;
+  const invalidOptions = options.filter((o) => optionError(o, values[o.key]));
+  const unitPrice = priceFor(product, color);
+  const total = unitPrice * qty;
 
   const message = [
     "Hello Etba3ly! I'd like to order from the store:",
-    `${product.name} x${qty} (${formatPrice(product.price)} each)`,
-    `Color: ${color.name}`,
+    `${product.name} x${qty} (${formatPrice(unitPrice)} each)`,
+    `${product.colorLabel || "Color"}: ${color.name}`,
     ...options
-      .filter((o) => String(values[o.key] || "").trim())
-      .map((o) => `${o.label}: ${String(values[o.key]).trim()}`),
+      .map((o) => [o, o.type === "choice" ? (values[o.key] || (o.choices || [])[0]) : values[o.key]])
+      .filter(([, v]) => String(v || "").trim())
+      .map(([o, v]) => `${o.label}: ${String(v).trim()}`),
     `Total: ${formatPrice(total)}`,
   ].join("\n");
 
   const handleOrder = (e) => {
-    if (missing.length > 0) {
+    if (invalidOptions.length > 0) {
       e.preventDefault();
       setTouched(true);
     }
@@ -188,25 +204,49 @@ function ProductModal({ product, onClose, whatsappNumber, resolveAsset }) {
         <Carousel key={product.id} slides={slides} product={product} color={color} />
 
         <h2 id="store-modal-title">{product.name}</h2>
-        <div className="store-modal-price">{formatPrice(product.price)}</div>
+        <div className="store-modal-price">{formatPrice(unitPrice)}</div>
         <p>{product.description}</p>
 
-        <ColorPicker colors={colors} value={color} onChange={setColor} />
+        <ColorPicker colors={colors} value={color} onChange={setColor} label={product.colorLabel || "Color"} />
 
         {options.map((o) => {
-          const invalid = touched && o.required && !String(values[o.key] || "").trim();
+          if (o.type === "choice" && Array.isArray(o.choices)) {
+            const current = values[o.key] || o.choices[0];
+            return (
+              <div key={o.key} className="store-field">
+                <span>{o.label}</span>
+                <div className="store-choices" role="radiogroup" aria-label={o.label}>
+                  {o.choices.map((ch) => (
+                    <button
+                      key={ch}
+                      type="button"
+                      role="radio"
+                      aria-checked={ch === current}
+                      className={ch === current ? "selected" : ""}
+                      onClick={() => setValues((v) => ({ ...v, [o.key]: ch }))}
+                    >
+                      {ch}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          }
+          const error = touched ? optionError(o, values[o.key]) : "";
           return (
             <label key={o.key} className="store-field">
               <span>{o.label}{o.required ? "" : " (optional)"}</span>
               <input
+                type={o.type === "spotify" ? "url" : "text"}
+                inputMode={o.type === "spotify" ? "url" : undefined}
                 value={values[o.key] || ""}
                 maxLength={o.maxLength}
                 placeholder={o.placeholder}
-                aria-invalid={invalid}
-                className={invalid ? "store-input-error" : ""}
+                aria-invalid={Boolean(error)}
+                className={error ? "store-input-error" : ""}
                 onChange={(e) => setValues((v) => ({ ...v, [o.key]: e.target.value }))}
               />
-              {invalid && <small className="store-error">This field is required.</small>}
+              {error && <small className="store-error">{error}</small>}
             </label>
           );
         })}
@@ -268,8 +308,11 @@ export default function StoreView({ onGoHome, onCustomOrder, whatsappNumber, res
         {items.map((p) => {
           const colors = productColors(p);
           const first = buildSlides(p, colors[0], resolveAsset)[0];
+          const prices = colors.map((c) => priceFor(p, c));
+          const minPrice = Math.min(...prices);
+          const priceLabel = (Math.max(...prices) > minPrice ? "From " : "") + formatPrice(minPrice);
           return (
-            <button key={p.id} type="button" className="store-card" onClick={() => setActive(p)} aria-label={`${p.name}, ${formatPrice(p.price)}`}>
+            <button key={p.id} type="button" className="store-card" onClick={() => setActive(p)} aria-label={`${p.name}, ${priceLabel}`}>
               <div className="store-card-media">
                 <Slide slide={first} product={p} color={colors[0]} />
                 {p.badge && <span className="store-badge">{p.badge}</span>}
@@ -277,10 +320,10 @@ export default function StoreView({ onGoHome, onCustomOrder, whatsappNumber, res
               <div className="store-card-body">
                 <h4>{p.name}</h4>
                 <div className="store-card-dots" aria-hidden="true">
-                  {colors.slice(0, 6).map((c) => <span key={c.name} style={{ background: c.hex }} />)}
+                  {colors.slice(0, 6).map((c) => <span key={c.name} style={{ background: c.hex2 ? `linear-gradient(180deg, ${c.hex} 0 50%, ${c.hex2} 50% 100%)` : c.hex }} />)}
                   {colors.length > 6 && <em>+{colors.length - 6}</em>}
                 </div>
-                <span className="store-price">{formatPrice(p.price)}</span>
+                <span className="store-price">{priceLabel}</span>
               </div>
             </button>
           );

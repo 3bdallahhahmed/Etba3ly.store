@@ -2,7 +2,7 @@
  * Generic placeholder illustrations for store products.
  * Intentionally simple shapes with no brand logos or character art.
  */
-const buildArt = (c, d) => ({
+const buildArt = (c, d, c2) => ({
   tag: (
     <>
       <circle cx="60" cy="34" r="9" fill="none" stroke="currentColor" strokeWidth="4" />
@@ -15,7 +15,16 @@ const buildArt = (c, d) => ({
     <>
       <circle cx="60" cy="18" r="7" fill="none" stroke="currentColor" strokeWidth="4" />
       <circle cx="60" cy="62" r="34" fill={c} opacity="0.9" />
-      <path d="M26 62a34 34 0 0 0 68 0z" fill="currentColor" opacity="0.18" />
+      {c2 ? (
+        <>
+          <path d="M26 62a34 34 0 0 0 68 0z" fill={c2} />
+          <rect x="26" y="59" width="68" height="6" fill="#1F2023" />
+          <circle cx="60" cy="62" r="9" fill="#1F2023" />
+          <circle cx="60" cy="62" r="5.5" fill={c2} />
+        </>
+      ) : (
+        <path d="M26 62a34 34 0 0 0 68 0z" fill="currentColor" opacity="0.18" />
+      )}
       <circle cx="48" cy="48" r="7" fill={d} opacity="0.35" />
     </>
   ),
@@ -47,6 +56,17 @@ const buildArt = (c, d) => ({
       <circle cx="60" cy="110" r="5" fill={c} />
     </>
   ),
+  holster: (
+    <>
+      <path d="M58 30h30a6 6 0 0 1 6 6v52a10 10 0 0 1-10 10H66a8 8 0 0 1-8-8z" fill={c} opacity="0.95" />
+      <rect x="62" y="40" width="26" height="4" rx="2" fill={d} opacity="0.35" />
+      <path d="M24 30h40v12H44v6a4 4 0 0 1-4 4h-4l-4 18H22l4-22h-2z" fill={c} />
+      <path d="M24 30h40v12H44v6a4 4 0 0 1-4 4h-4l-4 18H22l4-22h-2z" fill="#000" opacity="0.35" />
+      <rect x="26" y="33" width="34" height="3" rx="1.5" fill={d} opacity="0.4" />
+      <circle cx="20" cy="22" r="6" fill="none" stroke="currentColor" strokeWidth="3.5" />
+      <line x1="24" y1="26" x2="28" y2="30" stroke="currentColor" strokeWidth="3" />
+    </>
+  ),
   cube: (
     <>
       <path d="M60 20l34 18v40L60 96 26 78V38z" fill={c} opacity="0.85" />
@@ -55,17 +75,19 @@ const buildArt = (c, d) => ({
   ),
 });
 
-const isLight = (hex) => {
+const luma = (hex) => {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex || "");
-  if (!m) return false;
+  if (!m) return 128;
   const n = parseInt(m[1], 16);
   const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
-  return (0.299 * r + 0.587 * g + 0.114 * b) > 200;
+  return 0.299 * r + 0.587 * g + 0.114 * b;
 };
+const isLight = (hex) => luma(hex) > 200;
+const isDark = (hex) => luma(hex) < 60;
 
-export default function ProductArt({ art = "cube", size = 120, color = "var(--accent)" }) {
+export default function ProductArt({ art = "cube", size = 120, color = "var(--accent)", color2 = null }) {
   const light = isLight(color);
-  const ART = buildArt(color, light ? "#1A1A1A" : "#fff");
+  const ART = buildArt(color, light ? "#1A1A1A" : "#fff", color2);
   return (
     <svg
       viewBox="0 0 120 120"
@@ -74,10 +96,9 @@ export default function ProductArt({ art = "cube", size = 120, color = "var(--ac
       aria-hidden="true"
       style={{ color: "var(--text-primary)", transition: "color 0.3s ease" }}
     >
-      {isLight(color) && (
-        <filter id="art-edge"><feDropShadow dx="0" dy="0" stdDeviation="0.8" floodColor="#000" floodOpacity="0.45" /></filter>
-      )}
-      <g filter={isLight(color) ? "url(#art-edge)" : undefined}>
+      <filter id="art-edge-light"><feDropShadow dx="0" dy="0" stdDeviation="0.8" floodColor="#000" floodOpacity="0.45" /></filter>
+      <filter id="art-edge-dark"><feDropShadow dx="0" dy="0" stdDeviation="1.2" floodColor="#fff" floodOpacity="0.4" /></filter>
+      <g filter={light ? "url(#art-edge-light)" : isDark(color) ? "url(#art-edge-dark)" : undefined}>
       {ART[art] || ART.cube}
       </g>
     </svg>
