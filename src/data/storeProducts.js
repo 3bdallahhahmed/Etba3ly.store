@@ -14,6 +14,11 @@
  *                   These photos are tinted live to the selected color, so they
  *                   work best as a WHITE or LIGHT GRAY print on a TRANSPARENT
  *                   background (PNG cut-out).
+ *   - renders:      Optional photo-real renders made from the model files, one
+ *                   image per view and per color of each part, stacked live:
+ *                   { dir, views: [{id, label}], layers: ["blade", "handle"], fixed: ["ring"] }
+ *                   Files: <dir>/<view>-shadow.webp, <dir>/<view>-<layer>-<color>.webp
+ *                   (color in lowercase with dashes, e.g. "dark-green").
  *   - imagesByColor: Optional. Real photos per color, which replace the tinted
  *                   ones when that color is picked, e.g.
  *                   { Black: ["store/collapsible-sword/black-1.jpg"] }.
@@ -26,7 +31,11 @@
  *   - colorLabel:   Optional title for the picker, e.g. "Style". Default "Color".
  *   - options:      Optional text fields the customer fills in before ordering.
  *                   Add `type: "spotify"` to require a Spotify link, or
- *                   `type: "choice", choices: ["A", "B"]` for buttons.
+ *                   `type: "choice", choices: ["A", "B"]` for buttons. A choice
+ *                   can carry its own price: { label: "Large", price: 350 }
+ *                   (use `default: <index>` to preselect one).
+ *   - parts:        Optional, for multi-color prints: one color picker per part,
+ *                   e.g. [{ key: "blade", label: "Blade color", colors: [...] }].
  *   - badge:        Optional short label such as "New" or "Popular".
  *
  * Prices below are placeholders. Update them to your real prices.
@@ -41,21 +50,15 @@ export const STORE_COLORS = [
   { name: "Black", hex: "#1F2023" },
   { name: "White", hex: "#F4F4F6" },
   { name: "Silver", hex: "#B8BCC4" },
-  { name: "Space Grey", hex: "#5B5F66" },
   { name: "Red", hex: "#D7262B" },
   { name: "Orange", hex: "#FF7A12" },
   { name: "Yellow", hex: "#F7D21E" },
-  { name: "Pink", hex: "#F27BB0" },
   { name: "Violet", hex: "#7B4FC9" },
   { name: "Purple", hex: "#6A2C91" },
   { name: "Blue", hex: "#1F5FD1" },
   { name: "Baby Blue", hex: "#9CCFF0" },
   { name: "Turquoise", hex: "#1BB5B0" },
-  { name: "Mint Green", hex: "#8FE0B5" },
-  { name: "Green", hex: "#2FA84F" },
   { name: "Dark Green", hex: "#1F4D35" },
-  { name: "Olive Green", hex: "#6B7232" },
-  { name: "Sand Brown", hex: "#C2A476" },
 ];
 
 const STORE_PRODUCTS = [
@@ -70,9 +73,29 @@ const STORE_PRODUCTS = [
     description: "Print-in-place katana with a curved telescoping blade that slides out with a flick and collapses back into the handle. Display piece, not a toy for young kids.",
     art: "sword",
     images: [],
-    colors: ["Silver", "Black", "White", "Red", "Blue", "Violet", "Space Grey"],
+    renders: {
+      dir: "store/collapsible-sword",
+      views: [{ id: "hero", label: "Extended" }, { id: "detail", label: "Handle" }, { id: "collapsed", label: "Collapsed" }],
+      layers: ["blade", "handle"],
+    },
     badge: "New",
-    options: [],
+    // Two-color print: each part has its own color picker. First entry is the default.
+    parts: [
+      { key: "blade", label: "Blade color", colors: ["Red", "Silver", "Black", "White", "Blue", "Violet", "Purple", "Orange", "Yellow", "Turquoise"] },
+      { key: "handle", label: "Handle color", colors: ["Black", "Red", "White", "Silver", "Blue", "Violet", "Purple", "Dark Green"] },
+    ],
+    options: [
+      // Prices per size: edit freely after checking grams.
+      {
+        key: "size", type: "choice", label: "Size",
+        choices: [
+          { label: "Small (75%)", price: 180 },
+          { label: "Standard (100%)", price: 250 },
+          { label: "Large (125%)", price: 350 },
+        ],
+        default: 1,
+      },
+    ],
   },
   {
     // Designs:
@@ -102,6 +125,12 @@ const STORE_PRODUCTS = [
     description: "A tiny tumbler keychain that holds your lip balm, with a snap-on lid and handle.",
     art: "tumbler",
     images: [],
+    renders: {
+      dir: "store/stanley-cup-keychain",
+      views: [{ id: "front", label: "Front" }, { id: "side", label: "Side" }, { id: "top", label: "Top" }],
+      layers: ["body"],
+      fixed: ["ring"],
+    },
     colors: ["Baby Blue", "Dark Green", "Violet", "Black"],
     options: [],
   },
@@ -117,7 +146,7 @@ const STORE_PRODUCTS = [
     art: "soundwave",
     images: [],
     badge: "Custom song",
-    colors: ["Black", "White", "Baby Blue", "Pink", "Violet", "Red", "Green"],
+    colors: ["Black", "White", "Baby Blue", "Violet", "Red", "Turquoise", "Yellow"],
     options: [
       { key: "song", type: "spotify", label: "Spotify song link", placeholder: "https://open.spotify.com/track/...", maxLength: 300, required: true },
       { key: "note", label: "Song name (if you have no link)", placeholder: "e.g. Song title - Artist", maxLength: 120, required: false },
@@ -133,10 +162,31 @@ const STORE_PRODUCTS = [
     description: "A mini pistol keychain in a belt-clip holster. Clip it on, draw your keys, holster them back.",
     art: "holster",
     images: [],
-    colors: ["Black", "Space Grey", "Olive Green", "Sand Brown"],
+    renders: {
+      dir: "store/quickdraw-holster-keychain",
+      views: [{ id: "pair", label: "Pistol and holster" }, { id: "angle", label: "Angle" }, { id: "extended", label: "Extended magazine" }],
+      layers: ["body"],
+    },
+    colors: ["Black", "Dark Green", "Silver", "White"],
     options: [
       { key: "mag", type: "choice", label: "Magazine", choices: ["Standard", "Extended"] },
     ],
+  },
+  {
+    // Design: "Samurai Sword Incense Holder" by SlowPrints3D
+    // https://makerworld.com/en/models/2857532 (Standard Digital File License;
+    // the designer sells commercial files on Etsy)
+    id: "samurai-incense-holder",
+    name: "Samurai Sword Incense Holder",
+    price: 200,
+    description: "A katana on its stand that doubles as an incense holder. A calm desk piece.",
+    art: "sword",
+    images: [],
+    parts: [
+      { key: "blade", label: "Blade color", colors: ["Silver", "Red", "Black", "White"] },
+      { key: "handle", label: "Handle and stand color", colors: ["Black", "Red", "White", "Dark Green"] },
+    ],
+    options: [],
   },
   {
     id: "custom-name-keychain",

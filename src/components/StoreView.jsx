@@ -10,15 +10,53 @@ const formatPrice = (value) => `${Number(value || 0).toLocaleString("en-US")} EG
 /** Colors (or styles) a product offers, as {name, hex, hex2?, price?}. The first is the default. */
 function productColors(product) {
   if (!Array.isArray(product.colors) || product.colors.length === 0) return STORE_COLORS;
-  const list = product.colors
-    .map((n) => (n && typeof n === "object" && n.name)
-      ? n
-      : STORE_COLORS.find((c) => c.name.toLowerCase() === String(n).toLowerCase()))
-    .filter(Boolean);
+  const list = product.colors.map(resolveColor).filter(Boolean);
   return list.length ? list : STORE_COLORS;
 }
 
-const priceFor = (product, color) => (color && Number.isFinite(color.price) ? color.price : product.price);
+const resolveColor = (n) => (n && typeof n === "object" && n.name)
+  ? n
+  : STORE_COLORS.find((c) => c.name.toLowerCase() === String(n).toLowerCase());
+
+/** Part pickers for multi-color prints, as [{key, label, colors:[{name,hex}]}]. */
+function productParts(product) {
+  if (!Array.isArray(product.parts) || product.parts.length === 0) return null;
+  return product.parts.map((p) => {
+    const colors = (p.colors || []).map(resolveColor).filter(Boolean);
+    return { ...p, colors: colors.length ? colors : STORE_COLORS };
+  });
+}
+
+const choiceLabel = (ch) => (typeof ch === "object" ? ch.label : ch);
+const defaultChoice = (o) => (o.choices || [])[Number.isInteger(o.default) ? o.default : 0];
+
+/** Combined color used by previews: first part is the main color, second part is hex2. */
+function previewColor(parts, picked) {
+  const a = picked[parts[0].key];
+  const b = parts[1] ? picked[parts[1].key] : null;
+  return { name: parts.map((p) => picked[p.key].name).join(" / "), hex: a.hex, hex2: b ? b.hex : undefined };
+}
+
+/** Price: a picked choice with a price wins, then a color/style price, then the product price. */
+function priceFor(product, color, values = {}) {
+  for (const o of product.options || []) {
+    if (o.type !== "choice") continue;
+    const label = values[o.key] || choiceLabel(defaultChoice(o));
+    const ch = (o.choices || []).find((c) => choiceLabel(c) === label);
+    if (ch && typeof ch === "object" && Number.isFinite(ch.price)) return ch.price;
+  }
+  return color && Number.isFinite(color.price) ? color.price : product.price;
+}
+
+/** Every possible price, for the "From" label on cards. */
+function allPrices(product, colors) {
+  const list = colors.map((c) => priceFor(product, c));
+  for (const o of product.options || []) {
+    if (o.type !== "choice") continue;
+    for (const ch of o.choices || []) if (typeof ch === "object" && Number.isFinite(ch.price)) list.push(ch.price);
+  }
+  return list;
+}
 
 const SPOTIFY_RE = /^(https?:\/\/)?(open\.spotify\.com\/(intl-[a-z]+\/)?track\/[A-Za-z0-9]+|spotify\.link\/[A-Za-z0-9]+)/i;
 
@@ -37,9 +75,29 @@ const ART_VIEWS = [
   { label: "Detail", transform: "scale(1.7) translateY(8%)" },
 ];
 
-/** Slides for a product in a given color. Each slide is {kind, src?, tint, label}. */
-function buildSlides(product, color, resolveAsset) {
+const colorSlug = (name) => String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+/**
+ * Slides for a product in a given color. Each slide is {kind, src?, srcs?, tint, label}.
+ * layerColors maps a render layer (a part key, or "body") to its chosen color.
+ */
+function buildSlides(product, color, resolveAsset, layerColors = {}) {
   const resolve = (p) => (/^https?:\/\//.test(p) ? p : resolveAsset(p));
+  const r = product.renders;
+  if (r && Array.isArray(r.views) && r.views.length) {
+    return r.views.map((view) => ({
+      kind: "layers",
+      label: view.label || view.id,
+      srcs: [
+        resolve(`${r.dir}/${view.id}-shadow.webp`),
+        ...(r.fixed || []).map((f) => resolve(`${r.dir}/${view.id}-${f}.webp`)),
+        ...(r.layers || ["body"]).map((layer) => {
+          const c = layerColors[layer] || color;
+          return resolve(`${r.dir}/${view.id}-${layer}-${colorSlug(c.name)}.webp`);
+        }),
+      ],
+    }));
+  }
   const byColor = product.imagesByColor && product.imagesByColor[color.name];
   if (Array.isArray(byColor) && byColor.length) {
     return byColor.map((p, i) => ({ kind: "img", src: resolve(p), tint: false, label: `Photo ${i + 1}` }));
@@ -53,6 +111,15 @@ function buildSlides(product, color, resolveAsset) {
 /** One slide, recolored to the chosen color. */
 function Slide({ slide, product, color, large }) {
   const [broken, setBroken] = useState(false);
+  if (slide.kind === "layers") {
+    return (
+      <div className="store-render" role="img" aria-label={`${product.name} in ${color.name}, ${slide.label}`}>
+        {slide.srcs.map((src, i) => (
+          <img key={i} src={src} alt="" aria-hidden="true" draggable="false" loading={large ? "eager" : "lazy"} />
+        ))}
+      </div>
+    );
+  }
   if (slide.kind === "img" && !broken) {
     const mask = `url("${slide.src}")`;
     return (
@@ -154,7 +221,10 @@ function ColorPicker({ colors, value, onChange, label = "Color" }) {
 
 function ProductModal({ product, onClose, whatsappNumber, resolveAsset }) {
   const colors = useMemo(() => productColors(product), [product]);
-  const [color, setColor] = useState(colors[0]);
+  const parts = useMemo(() => productParts(product), [product]);
+  const [singleColor, setColor] = useState(colors[0]);
+  const [partColors, setPartColors] = useState(() => (parts ? Object.fromEntries(parts.map((p) => [p.key, p.colors[0]])) : {}));
+  const color = parts ? previewColor(parts, partColors) : singleColor;
   const [qty, setQty] = useState(1);
   const [values, setValues] = useState({});
   const [touched, setTouched] = useState(false);
@@ -170,18 +240,21 @@ function ProductModal({ product, onClose, whatsappNumber, resolveAsset }) {
     };
   }, [onClose]);
 
-  const slides = useMemo(() => buildSlides(product, color, resolveAsset), [product, color, resolveAsset]);
+  const layerColors = parts ? partColors : { body: singleColor };
+  const slides = useMemo(() => buildSlides(product, color, resolveAsset, layerColors), [product, color, resolveAsset, layerColors]);
   const options = product.options || [];
   const invalidOptions = options.filter((o) => optionError(o, values[o.key]));
-  const unitPrice = priceFor(product, color);
+  const unitPrice = priceFor(product, color, values);
   const total = unitPrice * qty;
 
   const message = [
     "Hello Etba3ly! I'd like to order from the store:",
     `${product.name} x${qty} (${formatPrice(unitPrice)} each)`,
-    `${product.colorLabel || "Color"}: ${color.name}`,
+    ...(parts
+      ? parts.map((p) => `${p.label}: ${partColors[p.key].name}`)
+      : [`${product.colorLabel || "Color"}: ${color.name}`]),
     ...options
-      .map((o) => [o, o.type === "choice" ? (values[o.key] || (o.choices || [])[0]) : values[o.key]])
+      .map((o) => [o, o.type === "choice" ? (values[o.key] || choiceLabel(defaultChoice(o))) : values[o.key]])
       .filter(([, v]) => String(v || "").trim())
       .map(([o, v]) => `${o.label}: ${String(v).trim()}`),
     `Total: ${formatPrice(total)}`,
@@ -207,27 +280,42 @@ function ProductModal({ product, onClose, whatsappNumber, resolveAsset }) {
         <div className="store-modal-price">{formatPrice(unitPrice)}</div>
         <p>{product.description}</p>
 
-        <ColorPicker colors={colors} value={color} onChange={setColor} label={product.colorLabel || "Color"} />
+        {parts
+          ? parts.map((p) => (
+            <ColorPicker
+              key={p.key}
+              colors={p.colors}
+              value={partColors[p.key]}
+              label={p.label}
+              onChange={(c) => setPartColors((prev) => ({ ...prev, [p.key]: c }))}
+            />
+          ))
+          : <ColorPicker colors={colors} value={color} onChange={setColor} label={product.colorLabel || "Color"} />}
 
         {options.map((o) => {
           if (o.type === "choice" && Array.isArray(o.choices)) {
-            const current = values[o.key] || o.choices[0];
+            const current = values[o.key] || choiceLabel(defaultChoice(o));
             return (
               <div key={o.key} className="store-field">
                 <span>{o.label}</span>
                 <div className="store-choices" role="radiogroup" aria-label={o.label}>
-                  {o.choices.map((ch) => (
-                    <button
-                      key={ch}
-                      type="button"
-                      role="radio"
-                      aria-checked={ch === current}
-                      className={ch === current ? "selected" : ""}
-                      onClick={() => setValues((v) => ({ ...v, [o.key]: ch }))}
-                    >
-                      {ch}
-                    </button>
-                  ))}
+                  {o.choices.map((ch) => {
+                    const lbl = choiceLabel(ch);
+                    const price = typeof ch === "object" && Number.isFinite(ch.price) ? ch.price : null;
+                    return (
+                      <button
+                        key={lbl}
+                        type="button"
+                        role="radio"
+                        aria-checked={lbl === current}
+                        className={lbl === current ? "selected" : ""}
+                        onClick={() => setValues((v) => ({ ...v, [o.key]: lbl }))}
+                      >
+                        <span>{lbl}</span>
+                        {price !== null && <small>{formatPrice(price)}</small>}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             );
@@ -306,15 +394,18 @@ export default function StoreView({ onGoHome, onCustomOrder, whatsappNumber, res
 
       <div className="store-grid">
         {items.map((p) => {
-          const colors = productColors(p);
-          const first = buildSlides(p, colors[0], resolveAsset)[0];
-          const prices = colors.map((c) => priceFor(p, c));
+          const parts = productParts(p);
+          const colors = parts ? parts[0].colors : productColors(p);
+          const firstPicks = parts ? Object.fromEntries(parts.map((pt) => [pt.key, pt.colors[0]])) : { body: colors[0] };
+          const cardColor = parts ? previewColor(parts, firstPicks) : colors[0];
+          const first = buildSlides(p, cardColor, resolveAsset, firstPicks)[0];
+          const prices = allPrices(p, parts ? [cardColor] : colors);
           const minPrice = Math.min(...prices);
           const priceLabel = (Math.max(...prices) > minPrice ? "From " : "") + formatPrice(minPrice);
           return (
             <button key={p.id} type="button" className="store-card" onClick={() => setActive(p)} aria-label={`${p.name}, ${priceLabel}`}>
               <div className="store-card-media">
-                <Slide slide={first} product={p} color={colors[0]} />
+                <Slide slide={first} product={p} color={cardColor} />
                 {p.badge && <span className="store-badge">{p.badge}</span>}
               </div>
               <div className="store-card-body">

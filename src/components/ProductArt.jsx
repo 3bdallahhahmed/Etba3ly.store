@@ -48,12 +48,18 @@ const buildArt = (c, d, c2) => ({
   ),
   sword: (
     <>
-      <path d="M60 8l8 14v54H52V22z" fill="currentColor" opacity="0.25" />
-      <path d="M60 8l8 14v54H52V22z" fill="none" stroke="currentColor" strokeWidth="2" opacity="0.6" />
-      <line x1="60" y1="22" x2="60" y2="72" stroke="currentColor" strokeWidth="1.5" opacity="0.5" />
-      <rect x="38" y="76" width="44" height="8" rx="4" fill={c} />
-      <rect x="55" y="84" width="10" height="22" rx="3" fill={c} opacity="0.8" />
-      <circle cx="60" cy="110" r="5" fill={c} />
+      {/* curved katana blade */}
+      <path d="M20 14 C 44 30, 66 52, 80 74 L 76 77 C 61 56, 40 34, 18 17 Z" fill={c} />
+      <path d="M20 14 C 44 30, 66 52, 80 74" fill="none" stroke="#fff" strokeWidth="1.2" opacity="0.45" />
+      {/* tsuba (guard) */}
+      <ellipse cx="80" cy="78" rx="9" ry="5" transform="rotate(-50 80 78)" fill={c2 || c} />
+      <ellipse cx="80" cy="78" rx="9" ry="5" transform="rotate(-50 80 78)" fill="none" stroke="#000" strokeWidth="1" opacity="0.35" />
+      {/* wrapped handle */}
+      <path d="M82 80 L 100 104 L 95 108 L 77 84 Z" fill={c2 || c} />
+      {[0, 1, 2, 3].map((i) => (
+        <path key={i} d={`M${83 + i * 4.2} ${84 + i * 5.4} l -4 3.4`} stroke={d} strokeWidth="1.4" opacity="0.45" />
+      ))}
+      <rect x="96" y="104" width="6" height="5" rx="1.5" transform="rotate(-50 99 106)" fill={c2 || c} />
     </>
   ),
   holster: (
