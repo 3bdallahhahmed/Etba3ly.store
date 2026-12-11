@@ -1,6 +1,8 @@
 import AdminDashboard from "./components/AdminDashboard";
 import FloatingWhatsAppButton from "./components/FloatingWhatsAppButton";
 import OrderFlow from "./components/OrderFlow";
+import StoreView from "./components/StoreView";
+import EntryChoices from "./components/EntryChoices";
 import { buildWhatsAppUrl } from "./utils/whatsapp";
 import {
   calculateOrderQuote,
@@ -52,8 +54,8 @@ const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || "sb_publisha
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 const PRINTERS = ["CC Abdalla", "CC Mazen"];
-const VALID_ROUTES = ["", "home", "order", "track", "full-gallery", "boss", "why", "about", "contact", "gallery"];
-const VALID_HASHES = ["", "#home", "#order", "#track", "#full-gallery", "#boss", "#why", "#about", "#contact", "#gallery"];
+const VALID_ROUTES = ["", "home", "store", "order", "track", "full-gallery", "boss", "why", "about", "contact", "gallery"];
+const VALID_HASHES = ["", "#home", "#store", "#order", "#track", "#full-gallery", "#boss", "#why", "#about", "#contact", "#gallery"];
 
 function parseCurrentRoute() {
   if (typeof window === "undefined") return "home";
@@ -3090,7 +3092,7 @@ export default function App() {
       </div>
 
       {/* 3D Canvas */}
-      {hash !== "#order" && hash !== "#boss" && (
+      {hash !== "#order" && hash !== "#store" && hash !== "#boss" && (
         <div className={`canvas-wrapper ${canvasReady ? "canvas-ready" : ""}`}>
           <div style={{ position: "sticky", top: 0, height: "100vh", width: "100%" }}>
             <CanvasErrorBoundary fallback={null}>
@@ -3140,8 +3142,9 @@ export default function App() {
             {darkMode ? <SunIcon /> : <MoonIcon />}
           </button>
           <a href="/why" onClick={(e) => { e.preventDefault(); navigateTo("why"); }}>Why Us</a>
+          <a href="/store" onClick={(e) => { e.preventDefault(); navigateTo("store"); }}>Store</a>
           <a href="/gallery" onClick={(e) => { e.preventDefault(); navigateTo("full-gallery"); }}>Gallery</a>
-          <a href="/order" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>Order</a>
+          <a href="/order" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>Custom Order</a>
           <a href="/track" onClick={(e) => { e.preventDefault(); navigateTo("track"); }}>Track</a>
           <a href="/contact" onClick={(e) => { e.preventDefault(); navigateTo("contact"); }}>Contact</a>
         </div>
@@ -3156,6 +3159,15 @@ export default function App() {
       <main>
         {hash === "#full-gallery" && <FullGalleryView items={galleryItems} onGoHome={() => navigateTo("home")} onItemClick={(item) => { setActiveGalleryItem(item); setActiveMediaIndex(0); }} />}
         
+        {hash === "#store" && (
+          <StoreView
+            onGoHome={() => navigateTo("home")}
+            onCustomOrder={() => navigateTo("order")}
+            whatsappNumber={config.whatsapp_number}
+            resolveAsset={getAssetPath}
+          />
+        )}
+
         {hash === "#order" && (
           <OrderFlow
             orderStep={orderStep}
@@ -3348,7 +3360,7 @@ export default function App() {
 
         {!VALID_HASHES.includes(hash) && <NotFoundPage />}
 
-        {(VALID_HASHES.includes(hash) && hash !== "#full-gallery" && hash !== "#order" && hash !== "#track") && (
+        {(VALID_HASHES.includes(hash) && hash !== "#full-gallery" && hash !== "#store" && hash !== "#order" && hash !== "#track") && (
           <>
           {/* -- HERO -- */}
           <section id="home" className="section-container animate-in">
@@ -3370,8 +3382,12 @@ export default function App() {
             </span>
             <h1 style={{ whiteSpace: "pre-line" }}>{config.hero_title}</h1>
             <p style={{ whiteSpace: "pre-line" }}>{config.hero_subtitle}</p>
+            <EntryChoices
+              onStore={() => navigateTo("store")}
+              onCustom={() => navigateTo("order")}
+              pricePerGram={config.price_per_gram}
+            />
             <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-              <a href="/order" className="btn btn-accent" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>Place an Order</a>
               {config.whatsapp_number && (
                 <a href={buildWhatsAppUrl(config.whatsapp_number)} target="_blank" rel="noopener noreferrer" className="btn btn-glass" style={{ gap: 8 }}>
                   <WhatsAppIcon /> Order via WhatsApp
@@ -3536,6 +3552,7 @@ export default function App() {
           </div>
           <div className="footer-col">
             <h4>Quick Links</h4>
+            <a href="/store" onClick={(e) => { e.preventDefault(); navigateTo("store"); }}>Store</a>
             <a href="/order" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>Place Order</a>
             <a href="/track" onClick={(e) => { e.preventDefault(); navigateTo("track"); }}>Track Order</a>
             <a href="/gallery" onClick={(e) => { e.preventDefault(); navigateTo("full-gallery"); }}>Gallery</a>

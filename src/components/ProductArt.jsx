@@ -1,0 +1,70 @@
+/**
+ * Generic placeholder illustrations for store products.
+ * Intentionally simple shapes with no brand logos or character art.
+ */
+const ART = {
+  tag: (
+    <>
+      <circle cx="60" cy="34" r="9" fill="none" stroke="currentColor" strokeWidth="4" />
+      <rect x="22" y="44" width="76" height="40" rx="12" fill="var(--accent)" opacity="0.9" />
+      <rect x="34" y="58" width="52" height="6" rx="3" fill="#fff" opacity="0.85" />
+      <rect x="40" y="68" width="40" height="5" rx="2.5" fill="#fff" opacity="0.55" />
+    </>
+  ),
+  sphere: (
+    <>
+      <circle cx="60" cy="18" r="7" fill="none" stroke="currentColor" strokeWidth="4" />
+      <circle cx="60" cy="62" r="34" fill="var(--accent)" opacity="0.9" />
+      <path d="M26 62a34 34 0 0 0 68 0z" fill="currentColor" opacity="0.18" />
+      <circle cx="48" cy="48" r="7" fill="#fff" opacity="0.35" />
+    </>
+  ),
+  tumbler: (
+    <>
+      <circle cx="56" cy="16" r="7" fill="none" stroke="currentColor" strokeWidth="4" />
+      <rect x="36" y="26" width="40" height="10" rx="4" fill="currentColor" opacity="0.6" />
+      <path d="M38 36h36l-5 60H43z" fill="var(--accent)" opacity="0.9" />
+      <path d="M74 46h8a8 8 0 0 1 8 8v14a8 8 0 0 1-8 8h-9" fill="none" stroke="var(--accent)" strokeWidth="6" />
+      <rect x="66" y="18" width="4" height="12" rx="2" fill="currentColor" opacity="0.6" />
+    </>
+  ),
+  soundwave: (
+    <>
+      <circle cx="18" cy="60" r="7" fill="none" stroke="currentColor" strokeWidth="4" />
+      <rect x="28" y="38" width="84" height="44" rx="12" fill="var(--accent)" opacity="0.9" />
+      {[10, 22, 30, 16, 26, 34, 18, 28, 12, 24, 20].map((h, i) => (
+        <rect key={i} x={36 + i * 6.6} y={60 - h / 2} width="3.6" height={h} rx="1.8" fill="#fff" opacity="0.9" />
+      ))}
+    </>
+  ),
+  sword: (
+    <>
+      <path d="M60 8l8 14v54H52V22z" fill="currentColor" opacity="0.25" />
+      <path d="M60 8l8 14v54H52V22z" fill="none" stroke="currentColor" strokeWidth="2" opacity="0.6" />
+      <line x1="60" y1="22" x2="60" y2="72" stroke="currentColor" strokeWidth="1.5" opacity="0.5" />
+      <rect x="38" y="76" width="44" height="8" rx="4" fill="var(--accent)" />
+      <rect x="55" y="84" width="10" height="22" rx="3" fill="var(--accent)" opacity="0.8" />
+      <circle cx="60" cy="110" r="5" fill="var(--accent)" />
+    </>
+  ),
+  cube: (
+    <>
+      <path d="M60 20l34 18v40L60 96 26 78V38z" fill="var(--accent)" opacity="0.85" />
+      <path d="M60 58l34-20M60 58L26 38M60 58v38" stroke="#fff" strokeWidth="2" opacity="0.6" fill="none" />
+    </>
+  ),
+};
+
+export default function ProductArt({ art = "cube", size = 120 }) {
+  return (
+    <svg
+      viewBox="0 0 120 120"
+      width={size}
+      height={size}
+      aria-hidden="true"
+      style={{ color: "var(--text-primary)" }}
+    >
+      {ART[art] || ART.cube}
+    </svg>
+  );
+}
