@@ -14,6 +14,9 @@
  *                   These photos are tinted live to the selected color, so they
  *                   work best as a WHITE or LIGHT GRAY print on a TRANSPARENT
  *                   background (PNG cut-out).
+ *   - photos:       Optional real photos shown first in the gallery, e.g.
+ *                   { files: ["store/<id>/photo-1.webp"], credit: "Designer / MakerWorld" }.
+ *                   They do not change with the color; the renders after them do.
  *   - renders:      Optional photo-real renders made from the model files, one
  *                   image per view and per color of each part, stacked live:
  *                   { dir, views: [{id, label}], layers: ["blade", "handle"], fixed: ["ring"] }
@@ -68,6 +71,7 @@ const STORE_PRODUCTS = [
     // License: MakerWorld Standard Digital File License. Selling prints needs the
     // designer's permission (commercial access via patreon.com/Mr_Andre).
     id: "collapsible-sword",
+    photos: { files: ["store/collapsible-sword/photo-1.webp", "store/collapsible-sword/photo-2.webp", "store/collapsible-sword/photo-3.webp"], credit: "Mr_Andre / MakerWorld" },
     name: "Collapsible Katana",
     price: 250,
     description: "Print-in-place katana with a curved telescoping blade that slides out with a flick and collapses back into the handle. Display piece, not a toy for young kids.",
@@ -103,6 +107,7 @@ const STORE_PRODUCTS = [
     //   Clickers: https://makerworld.com/en/models/2345033 by Steelman
     //             (Standard Digital File License, commercial license on Patreon)
     id: "pokeball-keychain",
+    photos: { files: ["store/pokeball-keychain/photo-1.webp", "store/pokeball-keychain/photo-2.webp", "store/pokeball-keychain/photo-3.webp"], credit: "MakerWorld designers" },
     name: "Pokeball Keychain",
     price: 70,
     description: "Mini ball keychain that opens and closes, or the clicker version with a satisfying keyboard click inside.",
@@ -120,6 +125,7 @@ const STORE_PRODUCTS = [
     // Design: "Stan-lee - Tumbler shaped lip balm holder keychain" by 3dprintifer
     // https://www.printables.com/model/933806 (non-commercial, commercial license on Patreon)
     id: "stanley-cup-keychain",
+    photos: { files: ["store/stanley-cup-keychain/photo-1.webp"], credit: "3dprintifer / Printables" },
     name: "Stanley Cup Keychain",
     price: 80,
     description: "A tiny tumbler keychain that holds your lip balm, with a snap-on lid and handle.",
@@ -140,6 +146,7 @@ const STORE_PRODUCTS = [
     // Workflow: make the code at spotifycodes.com from the customer's link,
     // then import it in MakerWorld Maker Lab as described on the model page.
     id: "spotify-code-keychain",
+    photos: { files: ["store/spotify-code-keychain/photo-1.webp", "store/spotify-code-keychain/photo-2.webp"], credit: "Image to Keychain / MakerWorld" },
     name: "Spotify Code Keychain",
     price: 90,
     description: "Your song as a scannable code on a 75 mm keychain. Paste the Spotify link and we print its code.",
@@ -157,6 +164,7 @@ const STORE_PRODUCTS = [
     // https://makerworld.com/en/models/2234929 (Standard Digital File License,
     // commercial license on Patreon)
     id: "quickdraw-holster-keychain",
+    photos: { files: ["store/quickdraw-holster-keychain/photo-1.webp", "store/quickdraw-holster-keychain/photo-2.webp", "store/quickdraw-holster-keychain/photo-3.webp"], credit: "hyperfixed / MakerWorld" },
     name: "QuickDraw Holster Keychain",
     price: 120,
     description: "A mini pistol keychain in a belt-clip holster. Clip it on, draw your keys, holster them back.",
@@ -177,14 +185,15 @@ const STORE_PRODUCTS = [
     // https://makerworld.com/en/models/2857532 (Standard Digital File License;
     // the designer sells commercial files on Etsy)
     id: "samurai-incense-holder",
+    photos: { files: ["store/samurai-incense-holder/photo-1.webp", "store/samurai-incense-holder/photo-2.webp"], credit: "SlowPrints3D / MakerWorld" },
     name: "Samurai Sword Incense Holder",
     price: 200,
-    description: "A katana on its stand that doubles as an incense holder. A calm desk piece.",
+    description: "A samurai figure on a long tray. The incense stick sits in his raised sword and the ash falls into the tray.",
     art: "sword",
     images: [],
     parts: [
-      { key: "blade", label: "Blade color", colors: ["Silver", "Red", "Black", "White"] },
-      { key: "handle", label: "Handle and stand color", colors: ["Black", "Red", "White", "Dark Green"] },
+      { key: "blade", label: "Sword color", colors: ["Silver", "Red", "Black", "White"] },
+      { key: "handle", label: "Figure and tray color", colors: ["Black", "Red", "White", "Dark Green"] },
     ],
     options: [],
   },

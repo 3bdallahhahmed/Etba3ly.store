@@ -83,6 +83,15 @@ const colorSlug = (name) => String(name || "").toLowerCase().replace(/[^a-z0-9]+
  */
 function buildSlides(product, color, resolveAsset, layerColors = {}) {
   const resolve = (p) => (/^https?:\/\//.test(p) ? p : resolveAsset(p));
+  const ph = product.photos;
+  const photoSlides = ph && Array.isArray(ph.files)
+    ? ph.files.map((f, i) => ({ kind: "img", src: resolve(f), tint: false, photo: true, credit: ph.credit, label: `Photo ${i + 1}` }))
+    : [];
+  return [...photoSlides, ...buildColorSlides(product, color, resolve, layerColors)];
+}
+
+/** Slides that follow the chosen color: renders, tinted images, or placeholder art. */
+function buildColorSlides(product, color, resolve, layerColors) {
   const r = product.renders;
   if (r && Array.isArray(r.views) && r.views.length) {
     return r.views.map((view) => ({
@@ -99,6 +108,7 @@ function buildSlides(product, color, resolveAsset, layerColors = {}) {
     }));
   }
   const byColor = product.imagesByColor && product.imagesByColor[color.name];
+  // (resolve is passed in from buildSlides)
   if (Array.isArray(byColor) && byColor.length) {
     return byColor.map((p, i) => ({ kind: "img", src: resolve(p), tint: false, label: `Photo ${i + 1}` }));
   }
@@ -117,6 +127,14 @@ function Slide({ slide, product, color, large }) {
         {slide.srcs.map((src, i) => (
           <img key={i} src={src} alt="" aria-hidden="true" draggable="false" loading={large ? "eager" : "lazy"} />
         ))}
+      </div>
+    );
+  }
+  if (slide.kind === "img" && slide.photo && !broken) {
+    return (
+      <div className="store-photo">
+        <img src={slide.src} alt={`${product.name}, ${slide.label}`} loading={large ? "eager" : "lazy"} draggable="false" onError={() => setBroken(true)} />
+        {large && slide.credit && <span className="store-photo-credit">Photo: {slide.credit}</span>}
       </div>
     );
   }
@@ -152,6 +170,18 @@ const Chevron = ({ dir }) => (
 function Carousel({ slides, product, color }) {
   const trackRef = useRef(null);
   const [index, setIndex] = useState(0);
+  const firstColorSlide = slides.findIndex((s) => !s.photo);
+  const colorKey = color.name;
+  const lastColor = useRef(colorKey);
+  useEffect(() => {
+    if (lastColor.current === colorKey) return;
+    lastColor.current = colorKey;
+    const el = trackRef.current;
+    // Picking a color while looking at a designer photo shows the first view in that color.
+    if (el && firstColorSlide > 0 && slides[index] && slides[index].photo) {
+      el.scrollTo({ left: firstColorSlide * el.clientWidth, behavior: "smooth" });
+    }
+  }, [colorKey, firstColorSlide, index, slides]);
 
   const goTo = useCallback((i) => {
     const el = trackRef.current;
