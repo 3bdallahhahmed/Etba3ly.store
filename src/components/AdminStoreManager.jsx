@@ -1018,6 +1018,14 @@ export default function AdminStoreManager({
         >
           <form
             onSubmit={handleSaveModalProduct}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent?.isComposing) {
+                const tag = (e.target?.tagName || '').toLowerCase();
+                if (tag === 'input' || tag === 'select') {
+                  e.preventDefault();
+                }
+              }
+            }}
             onClick={(e) => e.stopPropagation()}
             style={{
               width: '100%',
@@ -1076,6 +1084,7 @@ export default function AdminStoreManager({
                 </label>
                 <MathNumberInput
                   precision={0}
+                  commitOnEnter={true}
                   value={editingProduct.price}
                   onValueChange={(val) => setEditingProduct((prev) => ({ ...prev, price: Number(val) || 0 }))}
                   style={inputStyle}

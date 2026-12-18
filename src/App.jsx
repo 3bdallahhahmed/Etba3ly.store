@@ -11,7 +11,8 @@ import {
   DEFAULT_MATERIAL_RATES,
   parseFilamentCatalog,
   serializeFilamentCatalog,
-  normalizeMaterialKey
+  normalizeMaterialKey,
+  resolveMaterialRateEntry
 } from "./utils/pricingEngine";
 import React, { useState, useEffect, useRef, Suspense, useMemo, useCallback } from "react";
 import { createClient } from "@supabase/supabase-js";
@@ -1100,14 +1101,8 @@ export default function App() {
   const [orderNozzle, setOrderNozzle] = useState(0.40);
 
   const activeOrderRate = useMemo(() => {
-    const nk = normalizeMaterialKey(newOrder.material || "pla");
     const baseR = parseFloat(config.price_per_gram) || 3.5;
-    const md = (materialRates && (materialRates[nk] || materialRates[newOrder.material?.toLowerCase()])) || { selling_rate: baseR };
-    let r = Number(md.selling_rate) || baseR;
-    if ((nk === "pla" || nk === "pla_plus") && (r < baseR || r <= 2.0)) {
-      r = baseR;
-    }
-    return r;
+    return resolveMaterialRateEntry(materialRates, newOrder.material || "pla", baseR).selling_rate;
   }, [newOrder.material, materialRates, config.price_per_gram]);
 
   const itemEstimates = useMemo(() => {
@@ -2132,15 +2127,13 @@ export default function App() {
       const normMatKey = normalizeMaterialKey(newOrder.material || "PLA");
       const baseRate = parseFloat(config.price_per_gram) || 3.5;
       const customMatsWithActiveRate = { ...materialRates };
-      const existingMatObj = customMatsWithActiveRate[normMatKey] || {};
-      const resolvedRate = Number(existingMatObj.selling_rate) > 0
-        ? Number(existingMatObj.selling_rate)
-        : baseRate;
+      const resolvedMat = resolveMaterialRateEntry(materialRates, newOrder.material || "PLA", baseRate);
+      const resolvedRate = resolvedMat.selling_rate;
       customMatsWithActiveRate[normMatKey] = {
-        ...existingMatObj,
-        name: existingMatObj.name || newOrder.material || "PLA",
+        ...(resolvedMat.entry || {}),
+        name: resolvedMat.entry?.name || newOrder.material || "PLA",
         selling_rate: resolvedRate,
-        cost: Number(existingMatObj.cost) || 0.66
+        cost: resolvedMat.cost
       };
 
       const quote = calculateOrderQuote({
@@ -3188,6 +3181,7 @@ export default function App() {
         triggerOrderEmail={triggerOrderEmail}
         materials={materialRates}
         setMaterials={setMaterialRates}
+        configLoaded={configLoaded}
         storeConfig={storeConfig}
         onSaveStoreConfig={handleSaveStoreConfig}
       />

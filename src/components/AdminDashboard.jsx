@@ -22,7 +22,9 @@ import { getCleanCustomerNotes, setCustomerNotesInNotes } from '../utils/orderNo
 import {
   extractSiteConfigMeta,
   stripSiteConfigMeta,
-  saveSiteConfigPatch
+  saveSiteConfigPatch,
+  isOptionalTableAvailable,
+  markOptionalTableResult
 } from '../utils/siteConfigPersistence';
 
 // ─────────────────────────────────────────────────────────────
@@ -338,6 +340,7 @@ export default function AdminDashboard({
   triggerOrderEmail = null,
   materials: propMaterials,
   setMaterials: propSetMaterials,
+  configLoaded = true,
   storeConfig = null,
   onSaveStoreConfig = null
 }) {
@@ -441,6 +444,7 @@ export default function AdminDashboard({
   // Selected Order for Apple Inspector Slide-out Sheet
   const [selectedOrder, setSelectedOrder] = useState(null);
   const [inspectorTab, setInspectorTab] = useState('overview'); // 'overview' | 'specs' | 'payment'
+  const [editingOrderTotalId, setEditingOrderTotalId] = useState(null);
 
   // Pricing Parameters State
   const [pricingSettings, setPricingSettings] = useState(() => {
@@ -494,11 +498,19 @@ export default function AdminDashboard({
       localStorage.setItem('etba3ly_weekly_grams_goal', String(val));
       localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(updated));
       if (supabase) {
-        await supabase.from('pricing_settings').upsert({
-          id: 'default',
-          ...updated,
-          updated_at: new Date().toISOString()
-        });
+        const res = await saveSiteConfigPatch(supabase, config, {}, { pricingConfig: updated });
+        if (res.config) {
+          setConfig(res.config);
+        }
+        const hasSiteConfigPricingCol = Boolean(config && Object.prototype.hasOwnProperty.call(config, 'pricing_config'));
+        if (!hasSiteConfigPricingCol && isOptionalTableAvailable('pricing_settings')) {
+          const { error: psError, status: psStatus } = await supabase.from('pricing_settings').upsert({
+            id: 'default',
+            ...updated,
+            updated_at: new Date().toISOString()
+          });
+          markOptionalTableResult('pricing_settings', { error: psError, status: psStatus });
+        }
       }
       addToast(`Weekly production goal updated to ${val} g`, 'success');
     } catch (err) {
@@ -660,14 +672,22 @@ export default function AdminDashboard({
     async function loadRemote() {
       try {
         const { pricingConfig } = extractSiteConfigMeta(config);
+        const hasSiteConfigPricingCol = Boolean(config && Object.prototype.hasOwnProperty.call(config, 'pricing_config'));
         if (isMounted && pricingConfig && typeof pricingConfig === 'object' && !materialsDirtyRef.current) {
           setPricingSettings(prev => ({ ...prev, ...pricingConfig }));
           try {
             localStorage.setItem('etba3ly_pricing_settings', JSON.stringify({ ...DEFAULT_PRICING_SETTINGS, ...pricingConfig }));
           } catch {}
-        } else if (supabase && !materialsDirtyRef.current) {
+        } else if (
+          configLoaded &&
+          !hasSiteConfigPricingCol &&
+          supabase &&
+          !materialsDirtyRef.current &&
+          isOptionalTableAvailable('pricing_settings')
+        ) {
           try {
-            const { data: sData } = await supabase.from('pricing_settings').select('*').limit(1).maybeSingle();
+            const { data: sData, error: sError, status: sStatus } = await supabase.from('pricing_settings').select('*').limit(1).maybeSingle();
+            markOptionalTableResult('pricing_settings', { error: sError, status: sStatus });
             if (isMounted && sData) {
               setPricingSettings(prev => ({ ...prev, ...sData }));
               localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(sData));
@@ -694,7 +714,7 @@ export default function AdminDashboard({
     }
     loadRemote();
     return () => { isMounted = false; };
-  }, [supabase, config?.materials, config?.why_text, config?.pricing_config, config?.price_per_gram]);
+  }, [supabase, configLoaded, config?.materials, config?.why_text, config?.pricing_config, config?.price_per_gram]);
 
   // Keep selected order synced when orders list updates
   useEffect(() => {
@@ -1124,28 +1144,36 @@ export default function AdminDashboard({
         { pricingConfig: pricingSettings }
       );
 
-      if (supabase) {
-        try {
-          await supabase.from('pricing_settings').upsert({
-            id: 'default',
-            ...pricingSettings,
-            updated_at: new Date().toISOString()
-          });
-        } catch {}
+      const hasSiteConfigPricingCol = Boolean(config && Object.prototype.hasOwnProperty.call(config, 'pricing_config'));
+      const siteConfigStoresMaterials = Boolean(res.ok && config?.materials !== undefined);
+      if (supabase && (!hasSiteConfigPricingCol || !res.ok)) {
+        if (isOptionalTableAvailable('pricing_settings')) {
+          try {
+            const { error: psError, status: psStatus } = await supabase.from('pricing_settings').upsert({
+              id: 'default',
+              ...pricingSettings,
+              updated_at: new Date().toISOString()
+            });
+            markOptionalTableResult('pricing_settings', { error: psError, status: psStatus });
+          } catch {}
+        }
 
-        try {
-          const rows = Object.entries(nextMaterials).map(([material_key, mat]) => ({
-            material_key,
-            display_name: mat.name || material_key,
-            selling_rate_per_gram: Number(mat.selling_rate) || 0,
-            cost_per_gram: Number(mat.cost) || 0,
-            is_active: mat.in_stock !== false,
-            updated_at: new Date().toISOString()
-          }));
-          if (rows.length > 0) {
-            await supabase.from('material_rates').upsert(rows, { onConflict: 'material_key' });
-          }
-        } catch {}
+        if (!siteConfigStoresMaterials && isOptionalTableAvailable('material_rates')) {
+          try {
+            const rows = Object.entries(nextMaterials).map(([material_key, mat]) => ({
+              material_key,
+              display_name: mat.name || material_key,
+              selling_rate_per_gram: Number(mat.selling_rate) || 0,
+              cost_per_gram: Number(mat.cost) || 0,
+              is_active: mat.in_stock !== false,
+              updated_at: new Date().toISOString()
+            }));
+            if (rows.length > 0) {
+              const { error: mrError, status: mrStatus } = await supabase.from('material_rates').upsert(rows, { onConflict: 'material_key' });
+              markOptionalTableResult('material_rates', { error: mrError, status: mrStatus });
+            }
+          } catch {}
+        }
       }
 
       setConfig(res.config);
@@ -3794,37 +3822,72 @@ export default function AdminDashboard({
                       </span>
                     </div>
 
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, fontSize: 13 }}>
-                      <span style={{ color: theme.textSecondary }}>Total Order Amount</span>
-                      <MathNumberInput
-                        aria-label="Total Order Amount (EGP)"
-                        value={Number(selectedOrder.totalprice || 0)}
-                        precision={2}
-                        commitOnEnter={true}
-                        revertOnInvalid={true}
-                        suffix="EGP"
-                        onInvalid={(msg) => addToast(msg, 'error')}
-                        onCommit={(nextVal) => {
-                          const currentVal = Number(selectedOrder.totalprice || 0);
-                          if (Math.abs(nextVal - currentVal) > 0.001) {
-                            handleUpdateOrderPrice(selectedOrder, nextVal);
-                          }
-                        }}
-                        style={{
-                          width: 132,
-                          padding: '5px 38px 5px 10px',
-                          borderRadius: 6,
-                          background: theme.surface,
-                          border: `1px solid ${theme.border}`,
-                          color: theme.text,
-                          fontSize: 14,
-                          fontWeight: 700,
-                          textAlign: 'right',
-                          fontVariantNumeric: 'tabular-nums'
-                        }}
-                        suffixStyle={{ color: theme.textSecondary, fontSize: 11 }}
-                      />
-                    </div>
+                    {(() => {
+                      const orderTotalAmount = Number(selectedOrder.totalprice ?? selectedOrder.total_price ?? 0);
+                      const isEditingOrderTotal = editingOrderTotalId === selectedOrder.id;
+                      return (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, fontSize: 13 }}>
+                          <span style={{ color: theme.textSecondary }}>Total Order Amount</span>
+                          {isEditingOrderTotal ? (
+                            <MathNumberInput
+                              key={selectedOrder.id}
+                              aria-label="Total Order Amount (EGP)"
+                              value={orderTotalAmount}
+                              precision={2}
+                              commitOnEnter={true}
+                              revertOnInvalid={true}
+                              autoFocus={true}
+                              suffix="EGP"
+                              onInvalid={(msg) => addToast(msg, 'error')}
+                              onCancel={() => setEditingOrderTotalId(null)}
+                              onCommit={(nextVal) => {
+                                setEditingOrderTotalId(null);
+                                if (Math.abs(nextVal - orderTotalAmount) > 0.001) {
+                                  handleUpdateOrderPrice(selectedOrder, nextVal);
+                                }
+                              }}
+                              style={{
+                                width: 132,
+                                padding: '5px 38px 5px 10px',
+                                borderRadius: 6,
+                                background: theme.surface,
+                                border: `1px solid ${theme.border}`,
+                                color: theme.text,
+                                fontSize: 14,
+                                fontWeight: 700,
+                                textAlign: 'right',
+                                fontVariantNumeric: 'tabular-nums'
+                              }}
+                              suffixStyle={{ color: theme.textSecondary, fontSize: 11 }}
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setEditingOrderTotalId(selectedOrder.id)}
+                              title="Click to edit total order amount (supports math expressions)"
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                background: 'none',
+                                border: 'none',
+                                padding: '2px 4px',
+                                margin: '-2px -4px',
+                                borderRadius: 6,
+                                cursor: 'pointer',
+                                color: theme.text,
+                                fontSize: 15,
+                                fontWeight: 700,
+                                fontVariantNumeric: 'tabular-nums'
+                              }}
+                            >
+                              <span>{orderTotalAmount.toFixed(2)} EGP</span>
+                              <span style={{ fontSize: 11, fontWeight: 500, color: theme.accent }}>Edit</span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
                       <span style={{ color: theme.textSecondary }}>Deposit Status</span>

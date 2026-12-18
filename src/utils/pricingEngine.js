@@ -97,6 +97,45 @@ export function normalizeMaterialKey(rawName) {
 }
 
 /**
+ * Resolves a filament catalog entry and its selling rate from a material catalog
+ * using exact name, raw key, slug, and normalized key fallbacks without clamping.
+ */
+export function resolveMaterialRateEntry(materialRates = {}, rawMaterial = "pla", fallbackRate = 3.5) {
+  const safeFallback = Number(fallbackRate) > 0 ? Number(fallbackRate) : 3.5;
+  const cleanRaw = String(rawMaterial || "pla")
+    .replace(/\[restocking\]/gi, "")
+    .replace(/\[rate:[\d.]+\]/gi, "")
+    .replace(/\[cost:[\d.]+\]/gi, "")
+    .trim();
+  const lower = cleanRaw.toLowerCase();
+  const slug = lower.replace(/[^a-z0-9]/g, "_");
+  const normKey = normalizeMaterialKey(cleanRaw || "pla");
+  const mats = materialRates && typeof materialRates === "object" ? materialRates : {};
+
+  const directByName = Object.values(mats).find(
+    (m) => m && m.name && m.name.toLowerCase().trim() === lower
+  );
+  const entry =
+    directByName ||
+    mats[lower] ||
+    mats[slug] ||
+    mats[lower.replace(/\s+/g, "_")] ||
+    mats[normKey] ||
+    DEFAULT_MATERIAL_RATES[normKey] ||
+    DEFAULT_MATERIAL_RATES.pla;
+
+  const rate = Number(entry?.selling_rate);
+  const cost = Number(entry?.cost);
+
+  return {
+    key: normKey,
+    entry,
+    selling_rate: Number.isFinite(rate) && rate > 0 ? rate : safeFallback,
+    cost: Number.isFinite(cost) && cost >= 0 ? cost : 0.66
+  };
+}
+
+/**
  * Parses filaments and rates catalog from database config.
  * Supports HTML comment stash (<!--RATES_CATALOG:...-->), raw JSON, or comma-separated names.
  */
@@ -238,19 +277,12 @@ export function calculateOrderQuote({
     const h = (Number(item.printHours) || 0) * qty;
     const rawMat = String(item.materialKey || item.material || "").toLowerCase().trim();
     const cleanRawMat = rawMat.replace(/\[restocking\]/gi, '').trim();
-    const mKey = normalizeMaterialKey(cleanRawMat);
-    const directByName = Object.values(mats).find(m => m && m.name && m.name.toLowerCase().trim() === cleanRawMat);
-    const mData = directByName ||
-                  mats[cleanRawMat] ||
-                  mats[cleanRawMat.replace(/\s+/g, '_')] ||
-                  mats[mKey] ||
-                  DEFAULT_MATERIAL_RATES[mKey] ||
-                  DEFAULT_MATERIAL_RATES.pla;
+    const resolved = resolveMaterialRateEntry(mats, cleanRawMat, DEFAULT_MATERIAL_RATES.pla.selling_rate);
 
     totalWeightG += w;
     totalPrintHours += h; // Occupancy hours for jobs
-    materialCharge += w * mData.selling_rate;
-    rawMaterialCost += w * mData.cost;
+    materialCharge += w * resolved.selling_rate;
+    rawMaterialCost += w * resolved.cost;
   });
 
   const microThreshold = Number(cfg.micro_order_weight_threshold) || 17.0;

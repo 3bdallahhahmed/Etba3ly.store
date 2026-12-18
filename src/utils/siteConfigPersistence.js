@@ -193,3 +193,26 @@ export async function saveSiteConfigPatch(
     config: mergedLocalConfig,
   };
 }
+
+const unavailableOptionalTables = new Set();
+
+export function isMissingTableError(error, status) {
+  if (status === 404) return true;
+  if (!error) return false;
+  const code = String(error.code || '').toUpperCase();
+  if (code === 'PGRST205' || code === '42P01') return true;
+  const msg = String(error.message || '');
+  return /could not find the table|does not exist|schema cache/i.test(msg);
+}
+
+export function isOptionalTableAvailable(tableName) {
+  return !unavailableOptionalTables.has(tableName);
+}
+
+export function markOptionalTableResult(tableName, { error, status } = {}) {
+  if (isMissingTableError(error, status)) {
+    unavailableOptionalTables.add(tableName);
+    return false;
+  }
+  return true;
+}
