@@ -1,6 +1,9 @@
 import AdminDashboard from "./components/AdminDashboard";
 import FloatingWhatsAppButton from "./components/FloatingWhatsAppButton";
 import OrderFlow from "./components/OrderFlow";
+import StoreView from "./components/StoreView";
+import EntryChoices from "./components/EntryChoices";
+import { normalizeStoreConfig } from "./data/storeProducts";
 import { buildWhatsAppUrl } from "./utils/whatsapp";
 import {
   calculateOrderQuote,
@@ -22,6 +25,11 @@ import GalleryStudioUploader from "./utils/GalleryStudioUploader.jsx";
 import { processPartImageFile } from "./utils/partImageProcessor.js";
 import { upscaleImageFile } from "./utils/imageUpscaler.js";
 import { getCleanCustomerNotes } from "./utils/orderNotes.js";
+import {
+  extractSiteConfigMeta,
+  stripSiteConfigMeta,
+  saveSiteConfigPatch
+} from "./utils/siteConfigPersistence";
 
 function getAssetPath(file) {
   const clean = (file || "").replace(/^\/+/, "");
@@ -52,8 +60,8 @@ const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || "sb_publisha
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 const PRINTERS = ["CC Abdalla", "CC Mazen"];
-const VALID_ROUTES = ["", "home", "order", "track", "full-gallery", "boss", "why", "about", "contact", "gallery"];
-const VALID_HASHES = ["", "#home", "#order", "#track", "#full-gallery", "#boss", "#why", "#about", "#contact", "#gallery"];
+const VALID_ROUTES = ["", "home", "store", "order", "track", "full-gallery", "boss", "why", "about", "contact", "gallery"];
+const VALID_HASHES = ["", "#home", "#store", "#order", "#track", "#full-gallery", "#boss", "#why", "#about", "#contact", "#gallery"];
 
 function parseCurrentRoute() {
   if (typeof window === "undefined") return "home";
@@ -943,6 +951,17 @@ export default function App() {
     } catch (e) {}
     return DEFAULT_CONFIG;
   });
+  const storeConfig = useMemo(() => {
+    if (config?.store_config && typeof config.store_config === "object") {
+      return normalizeStoreConfig(config.store_config);
+    }
+    try {
+      const cachedStore = localStorage.getItem("etba3ly_store_config");
+      if (cachedStore) return normalizeStoreConfig(JSON.parse(cachedStore));
+    } catch {}
+    return normalizeStoreConfig(null);
+  }, [config?.store_config]);
+  const storeEnabled = storeConfig?.settings?.enabled !== false;
   const [configLoaded, setConfigLoaded] = useState(false);
   const [orders, setOrders] = useState([]);
   const [queuedOrdersCount, setQueuedOrdersCount] = useState(0);
@@ -952,9 +971,9 @@ export default function App() {
       const cached = localStorage.getItem('etba3ly_material_rates');
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (parsed.pla && Number(parsed.pla.selling_rate) <= 2.0) parsed.pla.selling_rate = 3.5;
-        if (parsed.pla_plus && Number(parsed.pla_plus.selling_rate) <= 2.0) parsed.pla_plus.selling_rate = 3.5;
-        return { ...DEFAULT_MATERIAL_RATES, ...parsed };
+        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+          return parsed;
+        }
       }
     } catch {}
     return { ...DEFAULT_MATERIAL_RATES };
@@ -1522,9 +1541,8 @@ export default function App() {
           ? Number(data.price_review_threshold)
           : (storedThreshold ? parseFloat(storedThreshold) : 300);
 
-        const cleanWhy = (data.why_text || DEFAULT_CONFIG.why_text)
-          .replace(/\s*<!--RATES_CATALOG:.*?-->/s, '')
-          .trim();
+        const { cleanWhyText, pricingConfig, storeConfig } = extractSiteConfigMeta(data);
+        const cleanWhy = cleanWhyText || DEFAULT_CONFIG.why_text;
 
         const isLegacy =
           !data.hero_title ||
@@ -1533,9 +1551,19 @@ export default function App() {
           data.brand_name === "PrintQueue" ||
           (data.why_title && data.why_title.includes("Speed"));
 
+        const pricingOverrides = pricingConfig && typeof pricingConfig === "object"
+          ? {
+              ...(pricingConfig.micro_order_weight_threshold !== undefined ? { micro_order_weight_threshold: Number(pricingConfig.micro_order_weight_threshold) } : {}),
+              ...(pricingConfig.micro_order_flat_price !== undefined ? { micro_order_flat_price: Number(pricingConfig.micro_order_flat_price) } : {}),
+              ...(pricingConfig.pickup_minimum !== undefined ? { pickup_minimum: Number(pricingConfig.pickup_minimum) } : {}),
+              ...(pricingConfig.shipping_minimum !== undefined ? { shipping_minimum: Number(pricingConfig.shipping_minimum) } : {}),
+            }
+          : {};
+
         const finalConfig = isLegacy ? {
           ...DEFAULT_CONFIG,
           ...data,
+          ...pricingOverrides,
           telegram_bot_token: data.telegram_bot_token || storedTelegramToken,
           telegram_chat_id: data.telegram_chat_id || storedTelegramChatId,
           discord_webhook_url: data.discord_webhook_url || storedDiscordWebhook,
@@ -1549,28 +1577,39 @@ export default function App() {
           colors: DEFAULT_CONFIG.colors,
           price_per_gram: data.price_per_gram || DEFAULT_CONFIG.price_per_gram,
           price_review_threshold: effectiveThreshold,
+          pricing_config: pricingConfig,
+          store_config: storeConfig,
         } : {
           ...data,
+          ...pricingOverrides,
           why_text: cleanWhy || DEFAULT_CONFIG.why_text,
           telegram_bot_token: data.telegram_bot_token || storedTelegramToken,
           telegram_chat_id: data.telegram_chat_id || storedTelegramChatId,
           discord_webhook_url: data.discord_webhook_url || storedDiscordWebhook,
           whatsapp_api_key: data.whatsapp_api_key || storedWhatsappApiKey,
           price_review_threshold: effectiveThreshold,
+          pricing_config: pricingConfig,
+          store_config: storeConfig,
         };
 
         setConfig(finalConfig);
+        if (pricingConfig) {
+          try {
+            localStorage.setItem("etba3ly_pricing_settings", JSON.stringify({ ...DEFAULT_PRICING_SETTINGS, ...pricingConfig }));
+          } catch {}
+        }
+        if (storeConfig) {
+          try {
+            localStorage.setItem("etba3ly_store_config", JSON.stringify(storeConfig));
+          } catch {}
+        }
         if (data.materials || data.why_text) {
           const effectiveStudentRate = parseFloat(finalConfig.price_per_gram) || 3.5;
           const activeRates = parseFilamentCatalog(data.materials, data.why_text, effectiveStudentRate);
-          if (activeRates.pla && (Number(activeRates.pla.selling_rate) <= 2.0 || Number(activeRates.pla.selling_rate) < effectiveStudentRate)) {
-            activeRates.pla.selling_rate = effectiveStudentRate;
+          if (activeRates && Object.keys(activeRates).length > 0) {
+            setMaterialRates(activeRates);
+            try { localStorage.setItem('etba3ly_material_rates', JSON.stringify(activeRates)); } catch (e) {}
           }
-          if (activeRates.pla_plus && (Number(activeRates.pla_plus.selling_rate) <= 2.0 || Number(activeRates.pla_plus.selling_rate) < effectiveStudentRate)) {
-            activeRates.pla_plus.selling_rate = effectiveStudentRate;
-          }
-          setMaterialRates(prev => ({ ...prev, ...activeRates }));
-          try { localStorage.setItem('etba3ly_material_rates', JSON.stringify(activeRates)); } catch (e) {}
         }
         try { localStorage.setItem("etba3ly_cached_config", JSON.stringify(finalConfig)); } catch (e) {}
       } else {
@@ -2094,10 +2133,9 @@ export default function App() {
       const baseRate = parseFloat(config.price_per_gram) || 3.5;
       const customMatsWithActiveRate = { ...materialRates };
       const existingMatObj = customMatsWithActiveRate[normMatKey] || {};
-      let resolvedRate = Number(existingMatObj.selling_rate) || baseRate;
-      if ((normMatKey === "pla" || normMatKey === "pla_plus") && (resolvedRate < baseRate || resolvedRate <= 2.0)) {
-        resolvedRate = baseRate;
-      }
+      const resolvedRate = Number(existingMatObj.selling_rate) > 0
+        ? Number(existingMatObj.selling_rate)
+        : baseRate;
       customMatsWithActiveRate[normMatKey] = {
         ...existingMatObj,
         name: existingMatObj.name || newOrder.material || "PLA",
@@ -2974,6 +3012,94 @@ export default function App() {
     });
   }
 
+  async function handleSaveStoreConfig(nextStoreConfig) {
+    const normalized = normalizeStoreConfig(nextStoreConfig);
+    try {
+      localStorage.setItem("etba3ly_store_config", JSON.stringify(normalized));
+    } catch {}
+    const res = await saveSiteConfigPatch(supabase, config, {}, { storeConfig: normalized });
+    setConfig(res.config);
+    if (!res.ok) {
+      addToast(res.error || "Failed to save store changes", "error");
+      return false;
+    }
+    addToast("Store catalog saved live!", "success");
+    return true;
+  }
+
+  async function handleStoreOrderSubmit({
+    product,
+    qty,
+    unitPrice,
+    total,
+    colorSummary,
+    optionLines = [],
+    customerName,
+    customerPhone,
+    deliveryMode = "pickup",
+    customerNote = ""
+  }) {
+    try {
+      const trackingCode = generateTrackingCode();
+      const depositRequired = Math.ceil(total * 0.5);
+      const remainingBalance = Math.max(0, total - depositRequired);
+      const noteParts = [
+        customerNote || "",
+        ...optionLines,
+        `[STORE:${product.id}]`,
+        `[QTY:${qty}]`,
+        `[UNIT_EGP:${unitPrice}]`,
+        `[DELIVERY:${deliveryMode}]`,
+        `[DEPOSIT:${depositRequired}]`,
+        `[BALANCE:${remainingBalance}]`
+      ].filter(Boolean);
+
+      const payload = {
+        name: customerName,
+        phone: String(customerPhone || "").replace(/[\s\-()]/g, ""),
+        email: savedUserInfo.email || null,
+        ordername: qty > 1 ? `${product.name} (x${qty})` : product.name,
+        material: "PLA+",
+        color: colorSummary || "Standard",
+        notes: noteParts.join(" ").trim(),
+        fileurl: "",
+        filesize: 0,
+        status: "queued",
+        priority: queuedOrdersCount,
+        weightgrams: 0,
+        pricepergram: 0,
+        totalprice: total,
+        tracking_code: trackingCode,
+        createdat: new Date().toISOString()
+      };
+
+      const { error: insertErr } = await supabase.from("orders").insert([payload]);
+      if (insertErr) {
+        return { ok: false, error: insertErr.message };
+      }
+
+      dispatchAllOrderAlerts(payload);
+      try {
+        localStorage.setItem("jp_user_info", JSON.stringify({
+          name: customerName,
+          phone: customerPhone,
+          email: savedUserInfo.email || ""
+        }));
+      } catch {}
+      try {
+        const savedCodes = JSON.parse(localStorage.getItem("jp_tracking_codes") || "[]");
+        savedCodes.push(trackingCode);
+        localStorage.setItem("jp_tracking_codes", JSON.stringify([...new Set(savedCodes)]));
+      } catch {}
+
+      fetchOrders();
+      addToast(`Store order ${trackingCode} placed!`, "success");
+      return { ok: true, trackingCode };
+    } catch (err) {
+      return { ok: false, error: err?.message || "Failed to place order" };
+    }
+  }
+
   async function handleUpdateCMS(e) {
     e.preventDefault();
     setSavingCMS(true);
@@ -2983,24 +3109,16 @@ export default function App() {
     localStorage.setItem("centurai_telegram_chat_id", (config.telegram_chat_id || "").trim());
     localStorage.setItem("centurai_discord_webhook_url", (config.discord_webhook_url || "").trim());
     localStorage.setItem("centurai_whatsapp_api_key", (config.whatsapp_api_key || "").trim());
-    
-    const dbPayload = { ...config, price_review_threshold: thresholdVal, id: 1 };
-    let { error } = await supabase.from("site_config").upsert(dbPayload);
-    if (error && error.message && error.message.toLowerCase().includes("column")) {
-      const safeConfig = { ...dbPayload };
-      delete safeConfig.telegram_bot_token;
-      delete safeConfig.telegram_chat_id;
-      delete safeConfig.discord_webhook_url;
-      delete safeConfig.whatsapp_api_key;
-      delete safeConfig.price_review_threshold;
-      const retry = await supabase.from("site_config").upsert(safeConfig);
-      error = retry.error;
-    }
 
-    if (error) {
-      addToast("Failed to save config: " + error.message, "error");
+    const res = await saveSiteConfigPatch(supabase, config, {
+      ...config,
+      price_review_threshold: thresholdVal
+    });
+
+    if (!res.ok) {
+      addToast("Failed to save config: " + res.error, "error");
     } else {
-      try { localStorage.setItem("etba3ly_cached_config", JSON.stringify(dbPayload)); } catch (e) {}
+      setConfig(res.config);
       addToast("Configuration saved!", "success");
     }
     setSavingCMS(false);
@@ -3070,6 +3188,8 @@ export default function App() {
         triggerOrderEmail={triggerOrderEmail}
         materials={materialRates}
         setMaterials={setMaterialRates}
+        storeConfig={storeConfig}
+        onSaveStoreConfig={handleSaveStoreConfig}
       />
     );
   }
@@ -3090,7 +3210,7 @@ export default function App() {
       </div>
 
       {/* 3D Canvas */}
-      {hash !== "#order" && hash !== "#boss" && (
+      {hash !== "#order" && hash !== "#store" && hash !== "#boss" && (
         <div className={`canvas-wrapper ${canvasReady ? "canvas-ready" : ""}`}>
           <div style={{ position: "sticky", top: 0, height: "100vh", width: "100%" }}>
             <CanvasErrorBoundary fallback={null}>
@@ -3140,8 +3260,11 @@ export default function App() {
             {darkMode ? <SunIcon /> : <MoonIcon />}
           </button>
           <a href="/why" onClick={(e) => { e.preventDefault(); navigateTo("why"); }}>Why Us</a>
+          {storeEnabled && (
+            <a href="/store" onClick={(e) => { e.preventDefault(); navigateTo("store"); }}>Store</a>
+          )}
           <a href="/gallery" onClick={(e) => { e.preventDefault(); navigateTo("full-gallery"); }}>Gallery</a>
-          <a href="/order" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>Order</a>
+          <a href="/order" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>{storeEnabled ? "Custom Print" : "Order"}</a>
           <a href="/track" onClick={(e) => { e.preventDefault(); navigateTo("track"); }}>Track</a>
           <a href="/contact" onClick={(e) => { e.preventDefault(); navigateTo("contact"); }}>Contact</a>
         </div>
@@ -3155,7 +3278,23 @@ export default function App() {
 
       <main>
         {hash === "#full-gallery" && <FullGalleryView items={galleryItems} onGoHome={() => navigateTo("home")} onItemClick={(item) => { setActiveGalleryItem(item); setActiveMediaIndex(0); }} />}
-        
+
+        {hash === "#store" && (
+          <StoreView
+            onGoHome={() => navigateTo("home")}
+            onCustomOrder={() => navigateTo("order")}
+            onTrackOrder={(code) => {
+              if (code) setTrackSearch(code);
+              navigateTo("track");
+            }}
+            onSubmitStoreOrder={handleStoreOrderSubmit}
+            copyToClipboard={copyToClipboard}
+            whatsappNumber={config.whatsapp_number}
+            resolveAsset={getAssetPath}
+            storeConfig={storeConfig}
+          />
+        )}
+
         {hash === "#order" && (
           <OrderFlow
             orderStep={orderStep}
@@ -3348,7 +3487,7 @@ export default function App() {
 
         {!VALID_HASHES.includes(hash) && <NotFoundPage />}
 
-        {(VALID_HASHES.includes(hash) && hash !== "#full-gallery" && hash !== "#order" && hash !== "#track") && (
+        {(VALID_HASHES.includes(hash) && hash !== "#full-gallery" && hash !== "#store" && hash !== "#order" && hash !== "#track") && (
           <>
           {/* -- HERO -- */}
           <section id="home" className="section-container animate-in">
@@ -3370,8 +3509,13 @@ export default function App() {
             </span>
             <h1 style={{ whiteSpace: "pre-line" }}>{config.hero_title}</h1>
             <p style={{ whiteSpace: "pre-line" }}>{config.hero_subtitle}</p>
+            <EntryChoices
+              onStore={() => navigateTo("store")}
+              onCustom={() => navigateTo("order")}
+              pricePerGram={config.price_per_gram}
+              storeSettings={storeConfig?.settings}
+            />
             <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-              <a href="/order" className="btn btn-accent" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>Place an Order</a>
               {config.whatsapp_number && (
                 <a href={buildWhatsAppUrl(config.whatsapp_number)} target="_blank" rel="noopener noreferrer" className="btn btn-glass" style={{ gap: 8 }}>
                   <WhatsAppIcon /> Order via WhatsApp
@@ -3384,7 +3528,7 @@ export default function App() {
           {/* -- WHY US -- */}
           <section id="why" className="section-container reveal">
             <h2>{config.why_title}</h2>
-            <p>{(config.why_text || "").replace(/\s*<!--RATES_CATALOG:.*?-->/s, "").trim()}</p>
+            <p>{stripSiteConfigMeta(config.why_text)}</p>
             <div className="feature-cards">
               {[
                 { icon: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{width: 36, height: 36, color: "var(--accent)"}}><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>, title: "Fast Turnaround", desc: "Most orders done in 24-48hrs" },
@@ -3536,7 +3680,10 @@ export default function App() {
           </div>
           <div className="footer-col">
             <h4>Quick Links</h4>
-            <a href="/order" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>Place Order</a>
+            {storeEnabled && (
+              <a href="/store" onClick={(e) => { e.preventDefault(); navigateTo("store"); }}>Store</a>
+            )}
+            <a href="/order" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>Custom Order</a>
             <a href="/track" onClick={(e) => { e.preventDefault(); navigateTo("track"); }}>Track Order</a>
             <a href="/gallery" onClick={(e) => { e.preventDefault(); navigateTo("full-gallery"); }}>Gallery</a>
             <a href="/about" onClick={(e) => { e.preventDefault(); navigateTo("about"); }}>About</a>
@@ -3561,7 +3708,7 @@ export default function App() {
       {config.show_socials !== false && hash !== "#boss" && (
         <FloatingWhatsAppButton
           phoneNumber={config.whatsapp_number}
-          hasFloatingCta={hash !== "#order" && hash !== "#boss"}
+          hasFloatingCta={hash !== "#order" && hash !== "#store" && hash !== "#boss"}
         />
       )}
 

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   DEFAULT_PRICING_SETTINGS,
   DEFAULT_MATERIAL_RATES,
@@ -12,12 +12,18 @@ import {
 } from '../utils/pricingEngine';
 import GalleryStudioUploader from '../utils/GalleryStudioUploader';
 import DeviceLiveTelemetry from './DeviceLiveTelemetry';
+import AdminStoreManager from './AdminStoreManager';
 import { usePrinterLiveMonitor } from '../utils/usePrinterLiveMonitor';
 import { DEVICE_TELEMETRY_SETUP_SQL } from '../utils/printerCloudSync';
 import MathNumberInput from './MathNumberInput';
 import { evaluateMathExpression } from '../utils/mathExpression';
 import { parseOrderFiles } from '../utils/orderFiles';
 import { getCleanCustomerNotes, setCustomerNotesInNotes } from '../utils/orderNotes';
+import {
+  extractSiteConfigMeta,
+  stripSiteConfigMeta,
+  saveSiteConfigPatch
+} from '../utils/siteConfigPersistence';
 
 // ─────────────────────────────────────────────────────────────
 // Minimalist Apple HIG Icons (1.5px Stroke, SVG Monochrome)
@@ -331,7 +337,9 @@ export default function AdminDashboard({
   isTestingEmail = false,
   triggerOrderEmail = null,
   materials: propMaterials,
-  setMaterials: propSetMaterials
+  setMaterials: propSetMaterials,
+  storeConfig = null,
+  onSaveStoreConfig = null
 }) {
   // Mobile Viewport Detection for clean responsive layouts on phones
   const [isMobile, setIsMobile] = useState(() => (typeof window !== 'undefined' ? window.innerWidth < 768 : false));
@@ -504,9 +512,9 @@ export default function AdminDashboard({
       const cached = localStorage.getItem('etba3ly_material_rates');
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (parsed.pla && Number(parsed.pla.selling_rate) <= 2.0) parsed.pla.selling_rate = 3.5;
-        if (parsed.pla_plus && Number(parsed.pla_plus.selling_rate) <= 2.0) parsed.pla_plus.selling_rate = 3.5;
-        return { ...DEFAULT_MATERIAL_RATES, ...parsed };
+        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+          return parsed;
+        }
       }
     } catch {}
     return { ...DEFAULT_MATERIAL_RATES };
@@ -514,6 +522,14 @@ export default function AdminDashboard({
 
   const materials = propMaterials || internalMaterials;
   const setMaterials = propSetMaterials || setInternalMaterials;
+
+  const materialsDirtyRef = useRef(false);
+  const savedMaterialsRef = useRef(materials);
+  const [isPricingDirty, setIsPricingDirty] = useState(false);
+  const markPricingDirty = () => {
+    materialsDirtyRef.current = true;
+    setIsPricingDirty(true);
+  };
 
   const [isAddFilamentOpen, setIsAddFilamentOpen] = useState(false);
   const [newFilament, setNewFilament] = useState({ name: '', selling_rate: 3.0, cost: 0.66 });
@@ -523,7 +539,7 @@ export default function AdminDashboard({
   const [isAddColorOpen, setIsAddColorOpen] = useState(false);
 
   useEffect(() => {
-    if (config && config.colors) {
+    if (config && config.colors && !materialsDirtyRef.current) {
       setColorsList(config.colors.split(',').map(c => c.trim()).filter(Boolean));
     }
   }, [config?.colors]);
@@ -535,7 +551,7 @@ export default function AdminDashboard({
     hero_title: config?.hero_title || "Your Idea.\nMade Real.",
     hero_subtitle: config?.hero_subtitle || "Upload your 3D design, pick your material, and we'll print it for you - fast, affordable, and right here on campus.",
     why_title: config?.why_title || "Why Print With Us?",
-    why_text: (config?.why_text || "").replace(/\s*<!--RATES_CATALOG:.*?-->/s, '').trim() || "We're students who love making things. Our setup is tuned for speed and precision, so you get your parts fast without breaking the bank. PLA, PETG, ABS, Carbon Fiber, TPU -- we've got what you need.",
+    why_text: stripSiteConfigMeta(config?.why_text) || "We're students who love making things. Our setup is tuned for speed and precision, so you get your parts fast without breaking the bank. PLA, PETG, ABS, Carbon Fiber, TPU -- we've got what you need.",
     price_per_gram: config?.price_per_gram || 3.5,
     whatsapp_number: config?.whatsapp_number || ""
   });
@@ -547,7 +563,7 @@ export default function AdminDashboard({
         hero_title: config.hero_title || "Your Idea.\nMade Real.",
         hero_subtitle: config.hero_subtitle || "Upload your 3D design, pick your material, and we'll print it for you - fast, affordable, and right here on campus.",
         why_title: config.why_title || "Why Print With Us?",
-        why_text: (config.why_text || "").replace(/\s*<!--RATES_CATALOG:.*?-->/s, '').trim(),
+        why_text: stripSiteConfigMeta(config.why_text),
         price_per_gram: config.price_per_gram || 3.5,
         whatsapp_number: config.whatsapp_number || ""
       });
@@ -558,8 +574,11 @@ export default function AdminDashboard({
     if (e) e.preventDefault();
     setSavingCMS(true);
     try {
-      const cleanWhyText = (cmsData.why_text || "").replace(/\s*<!--RATES_CATALOG:.*?-->/s, "").trim();
-      const newRate = parseFloat(cmsData.price_per_gram) || 3.5;
+      const cleanWhyText = stripSiteConfigMeta(cmsData.why_text);
+      const parsedCmsRate = parseFloat(cmsData.price_per_gram);
+      const newRate = Number.isFinite(parsedCmsRate) && parsedCmsRate > 0 ? parsedCmsRate : 3.5;
+      const rateChangedInCms = Math.abs(newRate - (parseFloat(config?.price_per_gram) || 3.5)) > 0.0001;
+
       const updatePayload = {
         hero_title: cmsData.hero_title,
         hero_subtitle: cmsData.hero_subtitle,
@@ -569,34 +588,32 @@ export default function AdminDashboard({
         whatsapp_number: (cmsData.whatsapp_number || "").trim()
       };
 
-      // Synchronize materials so PLA & PLA+ match configured student rate
       const updatedMaterials = { ...materials };
-      if (updatedMaterials.pla) {
+      if (rateChangedInCms && updatedMaterials.pla) {
         updatedMaterials.pla = { ...updatedMaterials.pla, selling_rate: newRate };
-      } else {
+      } else if (!updatedMaterials.pla) {
         updatedMaterials.pla = { name: "PLA", selling_rate: newRate, cost: 0.66, in_stock: true };
-      }
-      if (updatedMaterials.pla_plus) {
-        updatedMaterials.pla_plus = { ...updatedMaterials.pla_plus, selling_rate: newRate };
-      } else {
-        updatedMaterials.pla_plus = { name: "PLA+", selling_rate: newRate, cost: 0.70, in_stock: true };
       }
 
       const materialsString = serializeFilamentCatalog(updatedMaterials);
       updatePayload.materials = materialsString;
 
-      if (supabase) {
-        const { error } = await supabase.from('site_config').update(updatePayload).eq('id', 1);
-        if (error) throw error;
+      const res = await saveSiteConfigPatch(supabase, config, updatePayload);
+      if (!res.ok) {
+        addToast(res.error || 'Failed to save website content', 'error');
+        return;
       }
 
       setMaterials(updatedMaterials);
+      savedMaterialsRef.current = updatedMaterials;
+      materialsDirtyRef.current = false;
+      setIsPricingDirty(false);
       try {
         localStorage.setItem('etba3ly_material_rates', JSON.stringify(updatedMaterials));
-      } catch (err) {}
+      } catch {}
 
-      setConfig(prev => ({ ...prev, ...updatePayload }));
-      addToast('Website content and student rates updated live!', 'success');
+      setConfig(res.config);
+      addToast('Website content and rates updated live!', 'success');
     } catch (err) {
       console.error(err);
       addToast('Failed to save website content: ' + (err.message || err), 'error');
@@ -637,49 +654,38 @@ export default function AdminDashboard({
   const [showEmailPreviewModal, setShowEmailPreviewModal] = useState(false);
   const [emailPreviewStatus, setEmailPreviewStatus] = useState('queued');
 
-  // Sync Remote Settings
+  // Sync Remote Settings from site_config (single source of truth)
   useEffect(() => {
     let isMounted = true;
     async function loadRemote() {
       try {
-        if (supabase) {
-          const { data: sData } = await supabase.from('pricing_settings').select('*').limit(1).maybeSingle();
-          if (isMounted && sData) {
-            setPricingSettings(prev => ({ ...prev, ...sData }));
-            localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(sData));
-          }
-          const { data: mData } = await supabase.from('material_rates').select('*');
-          const effectiveStudentRate = parseFloat(config?.price_per_gram) || 3.5;
-          if (isMounted && mData && mData.length > 0) {
-            const mapped = {};
-            mData.forEach(m => {
-              let sRate = Number(m.selling_rate_per_gram);
-              if ((m.material_key === 'pla' || m.material_key === 'pla_plus') && (sRate <= 2.0 || sRate < effectiveStudentRate)) {
-                sRate = effectiveStudentRate;
-              }
-              mapped[m.material_key] = {
-                name: m.display_name,
-                selling_rate: sRate,
-                cost: Number(m.cost_per_gram),
-                in_stock: m.is_active !== false
-              };
-            });
-            setMaterials(prev => ({ ...prev, ...mapped }));
-            localStorage.setItem('etba3ly_material_rates', JSON.stringify(mapped));
-            return;
+        const { pricingConfig } = extractSiteConfigMeta(config);
+        if (isMounted && pricingConfig && typeof pricingConfig === 'object' && !materialsDirtyRef.current) {
+          setPricingSettings(prev => ({ ...prev, ...pricingConfig }));
+          try {
+            localStorage.setItem('etba3ly_pricing_settings', JSON.stringify({ ...DEFAULT_PRICING_SETTINGS, ...pricingConfig }));
+          } catch {}
+        } else if (supabase && !materialsDirtyRef.current) {
+          try {
+            const { data: sData } = await supabase.from('pricing_settings').select('*').limit(1).maybeSingle();
+            if (isMounted && sData) {
+              setPricingSettings(prev => ({ ...prev, ...sData }));
+              localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(sData));
+            }
+          } catch {
+            // Optional legacy pricing_settings table may not exist
           }
         }
-        if (config && (config.materials || config.why_text)) {
+
+        if (config && (config.materials || config.why_text) && !materialsDirtyRef.current) {
           const effectiveStudentRate = parseFloat(config?.price_per_gram) || 3.5;
           const mapped = parseFilamentCatalog(config.materials, config.why_text, effectiveStudentRate);
           if (isMounted && mapped && Object.keys(mapped).length > 0) {
-            if (mapped.pla && (mapped.pla.selling_rate <= 2.0 || mapped.pla.selling_rate < effectiveStudentRate)) {
-              mapped.pla.selling_rate = effectiveStudentRate;
-            }
-            if (mapped.pla_plus && (mapped.pla_plus.selling_rate <= 2.0 || mapped.pla_plus.selling_rate < effectiveStudentRate)) {
-              mapped.pla_plus.selling_rate = effectiveStudentRate;
-            }
-            setMaterials(prev => ({ ...prev, ...mapped }));
+            setMaterials(mapped);
+            savedMaterialsRef.current = mapped;
+            try {
+              localStorage.setItem('etba3ly_material_rates', JSON.stringify(mapped));
+            } catch {}
           }
         }
       } catch (e) {
@@ -688,7 +694,7 @@ export default function AdminDashboard({
     }
     loadRemote();
     return () => { isMounted = false; };
-  }, [supabase, config?.materials, config?.why_text]);
+  }, [supabase, config?.materials, config?.why_text, config?.pricing_config, config?.price_per_gram]);
 
   // Keep selected order synced when orders list updates
   useEffect(() => {
@@ -1033,7 +1039,8 @@ export default function AdminDashboard({
     setMaterials(updated);
     setNewFilament({ name: '', selling_rate: 3.0, cost: 0.66 });
     setIsAddFilamentOpen(false);
-    addToast(`Added ${nameTrimmed}. Click Save to publish live.`, 'success');
+    markPricingDirty();
+    addToast(`Added ${nameTrimmed}. Click Save Filament Prices to publish live.`, 'info');
   };
 
   const handleDeleteFilament = (key, matName) => {
@@ -1041,7 +1048,8 @@ export default function AdminDashboard({
     const updated = { ...materials };
     delete updated[key];
     setMaterials(updated);
-    addToast(`Deleted ${matName}. Click Save to publish live.`, 'info');
+    markPricingDirty();
+    addToast(`Deleted ${matName}. Click Save Filament Prices to publish live.`, 'info');
   };
 
   const handleToggleFilamentStock = (key) => {
@@ -1056,7 +1064,8 @@ export default function AdminDashboard({
       }
     };
     setMaterials(updated);
-    addToast(`${current.name} marked as ${nextStock ? 'In Stock' : 'Restocking Soon'}. Click Save to publish.`, 'info');
+    markPricingDirty();
+    addToast(`${current.name} marked as ${nextStock ? 'In Stock' : 'Restocking Soon'}. Click Save Filament Prices to publish.`, 'info');
   };
 
   const handleAddColor = (e) => {
@@ -1074,7 +1083,8 @@ export default function AdminDashboard({
     setColorsList(updated);
     setNewColorInput('');
     setIsAddColorOpen(false);
-    addToast(`Added ${trimmed}. Click Save Parameters to publish live.`, 'success');
+    markPricingDirty();
+    addToast(`Added ${trimmed}. Click Save Parameters to publish live.`, 'info');
   };
 
   const handleDeleteColor = (colorToDelete) => {
@@ -1084,68 +1094,76 @@ export default function AdminDashboard({
     }
     const updated = colorsList.filter(c => c !== colorToDelete);
     setColorsList(updated);
+    markPricingDirty();
     addToast(`Removed ${colorToDelete}. Click Save Parameters to publish live.`, 'info');
   };
 
-  const handleSaveFinancials = async (e) => {
+  const handleSaveFinancials = async (e, overrideMaterials = null) => {
     if (e) e.preventDefault();
     setSavingSettings(true);
     try {
+      const nextMaterials = overrideMaterials || materials;
       localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(pricingSettings));
-      localStorage.setItem('etba3ly_material_rates', JSON.stringify(materials));
+      localStorage.setItem('etba3ly_material_rates', JSON.stringify(nextMaterials));
 
-      const materialsString = serializeFilamentCatalog(materials);
+      const materialsString = serializeFilamentCatalog(nextMaterials);
       const colorsString = colorsList.join(', ');
-      const cleanWhy = (config.why_text || '').replace(/\s*<!--RATES_CATALOG:.*?-->/s, '').trim();
+      const activeStudentRate =
+        Number(nextMaterials.pla?.selling_rate) > 0
+          ? Number(nextMaterials.pla.selling_rate)
+          : (parseFloat(cmsData.price_per_gram) || 3.5);
 
-      let cloudSuccess = false;
-      let cloudErrorMsg = null;
-
-      if (supabase) {
-        const studentRate = materials.pla?.selling_rate || parseFloat(cmsData.price_per_gram) || 3.5;
-        const { data, error } = await supabase.from('site_config').update({
+      const res = await saveSiteConfigPatch(
+        supabase,
+        config,
+        {
           materials: materialsString,
           colors: colorsString,
-          why_text: cleanWhy,
-          price_per_gram: studentRate
-        }).eq('id', 1).select();
+          price_per_gram: activeStudentRate
+        },
+        { pricingConfig: pricingSettings }
+      );
 
-        if (error) {
-          cloudErrorMsg = error.message;
-        } else if (data && data.length > 0) {
-          cloudSuccess = true;
-        }
-
+      if (supabase) {
         try {
           await supabase.from('pricing_settings').upsert({
             id: 'default',
             ...pricingSettings,
             updated_at: new Date().toISOString()
           });
-        } catch (e) {}
+        } catch {}
+
+        try {
+          const rows = Object.entries(nextMaterials).map(([material_key, mat]) => ({
+            material_key,
+            display_name: mat.name || material_key,
+            selling_rate_per_gram: Number(mat.selling_rate) || 0,
+            cost_per_gram: Number(mat.cost) || 0,
+            is_active: mat.in_stock !== false,
+            updated_at: new Date().toISOString()
+          }));
+          if (rows.length > 0) {
+            await supabase.from('material_rates').upsert(rows, { onConflict: 'material_key' });
+          }
+        } catch {}
       }
 
-      const activeStudentRate = materials.pla?.selling_rate || parseFloat(cmsData.price_per_gram) || 3.5;
-      setConfig(prev => ({
-        ...prev,
-        materials: materialsString,
-        colors: colorsString,
-        why_text: cleanWhy,
-        price_per_gram: activeStudentRate
-      }));
+      setConfig(res.config);
       setCmsData(prev => ({ ...prev, price_per_gram: activeStudentRate }));
-      setMaterials(materials);
+      setMaterials(nextMaterials);
 
-      if (cloudSuccess) {
-        addToast('Filaments, colors & pricing synced live to ordering website', 'success');
-      } else if (cloudErrorMsg) {
-        addToast(`Saved locally. Cloud sync warning: ${cloudErrorMsg}`, 'info');
-      } else {
-        addToast('Parameters saved locally. Log into Admin account to sync cloud database.', 'info');
+      if (!res.ok) {
+        addToast(res.error || 'Failed to save pricing to cloud database.', 'error');
+        return;
       }
+
+      savedMaterialsRef.current = nextMaterials;
+      materialsDirtyRef.current = false;
+      setIsPricingDirty(false);
+      addToast('Filaments, colors & pricing saved live', 'success');
     } catch (err) {
       console.error('Error saving pricing:', err);
-      addToast('Saved locally: ' + (err.message || err), 'info');
+      addToast('Failed to save pricing: ' + (err.message || err), 'error');
     } finally {
       setSavingSettings(false);
     }
@@ -1545,6 +1563,7 @@ export default function AdminDashboard({
             <nav style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               {[
                 { id: 'orders', label: 'Orders' },
+                { id: 'store', label: 'Store' },
                 { id: 'fleet', label: 'Devices' },
                 { id: 'partners', label: 'Finance' },
                 { id: 'settings', label: 'Settings' },
@@ -1642,6 +1661,7 @@ export default function AdminDashboard({
           }}>
             {[
               { id: 'orders', label: 'Orders' },
+              { id: 'store', label: 'Store' },
               { id: 'fleet', label: 'Devices' },
               { id: 'partners', label: 'Finance' },
               { id: 'settings', label: 'Settings' },
@@ -1705,6 +1725,7 @@ export default function AdminDashboard({
               <div>
                 <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em', margin: 0, color: theme.text }}>
                   {activeNav === 'orders' && 'Orders'}
+                  {activeNav === 'store' && 'Ready-Made Store'}
                   {activeNav === 'fleet' && 'Devices'}
                   {activeNav === 'partners' && 'Finance & Production Goals'}
                   {activeNav === 'settings' && 'Workshop Settings'}
@@ -1712,6 +1733,7 @@ export default function AdminDashboard({
                 </h1>
                 <span style={{ fontSize: 13, color: theme.textSecondary, marginTop: 2, display: 'inline-block' }}>
                   {activeNav === 'orders' && `${filteredOrders.length} orders configured`}
+                  {activeNav === 'store' && 'Manage ready-made items, fixed prices, photos, and color options'}
                   {activeNav === 'fleet' && '2 CoreXY Elegoo Centauri Carbon devices active'}
                   {activeNav === 'partners' && `Weekly target: ${weeklyAnalytics.goal}g · Track partner production and direct earnings`}
                   {activeNav === 'settings' && 'Dynamic pricing rates and CMS settings'}
@@ -2255,6 +2277,31 @@ export default function AdminDashboard({
                 </table>
               </div>
             )
+          )}
+
+          {activeNav === 'store' && (
+            <AdminStoreManager
+              storeConfig={storeConfig}
+              workshopColors={colorsList.join(', ')}
+              supabase={supabase}
+              theme={theme}
+              isAppleDark={isAppleDark}
+              addToast={addToast}
+              resolveAsset={getAssetPath}
+              onSaveStoreConfig={async (nextStoreCfg) => {
+                if (typeof onSaveStoreConfig === 'function') {
+                  return await onSaveStoreConfig(nextStoreCfg);
+                }
+                const res = await saveSiteConfigPatch(supabase, config, {}, { storeConfig: nextStoreCfg });
+                if (!res.ok) {
+                  addToast(res.error || 'Failed to save store changes', 'error');
+                  return false;
+                }
+                setConfig(res.config);
+                addToast('Store catalog saved live!', 'success');
+                return true;
+              }}
+            />
           )}
 
           {/* ───────────────────────────────────────────────────────── */}
@@ -2953,11 +3000,14 @@ export default function AdminDashboard({
                     <MathNumberInput
                       precision={2}
                       value={pricingSettings.micro_order_weight_threshold ?? 17}
-                      onValueChange={val => setPricingSettings({ ...pricingSettings, micro_order_weight_threshold: val ?? 17 })}
+                      onValueChange={val => {
+                        markPricingDirty();
+                        setPricingSettings({ ...pricingSettings, micro_order_weight_threshold: val ?? 17 });
+                      }}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
-                      Orders below this weight activate the 50 EGP flat price.
+                      Orders below this weight activate the flat price.
                     </div>
                   </div>
 
@@ -2968,11 +3018,14 @@ export default function AdminDashboard({
                     <MathNumberInput
                       precision={2}
                       value={pricingSettings.micro_order_flat_price ?? 50}
-                      onValueChange={val => setPricingSettings({ ...pricingSettings, micro_order_flat_price: val ?? 50 })}
+                      onValueChange={val => {
+                        markPricingDirty();
+                        setPricingSettings({ ...pricingSettings, micro_order_flat_price: val ?? 50 });
+                      }}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
-                      Fixed flat rate applied for prints under 17g.
+                      Fixed flat rate applied for prints under threshold.
                     </div>
                   </div>
 
@@ -2983,7 +3036,10 @@ export default function AdminDashboard({
                     <MathNumberInput
                       precision={2}
                       value={pricingSettings.pickup_minimum}
-                      onValueChange={val => setPricingSettings({ ...pricingSettings, pickup_minimum: val })}
+                      onValueChange={val => {
+                        markPricingDirty();
+                        setPricingSettings({ ...pricingSettings, pickup_minimum: val });
+                      }}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
@@ -2998,7 +3054,10 @@ export default function AdminDashboard({
                     <MathNumberInput
                       precision={2}
                       value={pricingSettings.shipping_minimum}
-                      onValueChange={val => setPricingSettings({ ...pricingSettings, shipping_minimum: val })}
+                      onValueChange={val => {
+                        markPricingDirty();
+                        setPricingSettings({ ...pricingSettings, shipping_minimum: val });
+                      }}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
@@ -3010,27 +3069,61 @@ export default function AdminDashboard({
 
                 {/* Materials Table */}
                 <div style={{ marginTop: 12 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
                     <div>
-                      <div style={{ fontSize: 13, fontWeight: 600, color: theme.text }}>Workshop Filaments & Rates</div>
-                      <div style={{ fontSize: 11, color: theme.textSecondary }}>Configure pricing, purchase costs, and live availability for customers.</div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <div style={{ fontSize: 13, fontWeight: 600, color: theme.text }}>Workshop Filaments & Rates</div>
+                        {isPricingDirty && (
+                          <span style={{
+                            padding: '2px 8px',
+                            borderRadius: 980,
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            background: 'rgba(255, 149, 0, 0.14)',
+                            color: theme.statusOrange,
+                            border: '1px solid rgba(255, 149, 0, 0.35)'
+                          }}>
+                            Unsaved changes
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11, color: theme.textSecondary }}>Changes save automatically on Enter/blur or via Save Filament Prices.</div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setIsAddFilamentOpen(!isAddFilamentOpen)}
-                      style={{
-                        padding: '5px 12px',
-                        borderRadius: 980,
-                        fontSize: 12,
-                        fontWeight: 600,
-                        background: theme.buttonSecondaryBg,
-                        color: theme.buttonSecondaryText,
-                        border: `1px solid ${theme.border}`,
-                        cursor: 'pointer'
-                      }}
-                    >
-                      {isAddFilamentOpen ? 'Cancel' : '+ Add Filament'}
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => setIsAddFilamentOpen(!isAddFilamentOpen)}
+                        style={{
+                          padding: '5px 12px',
+                          borderRadius: 980,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          background: theme.buttonSecondaryBg,
+                          color: theme.buttonSecondaryText,
+                          border: `1px solid ${theme.border}`,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {isAddFilamentOpen ? 'Cancel' : '+ Add Filament'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSettings}
+                        onClick={() => handleSaveFinancials(null)}
+                        style={{
+                          padding: '6px 14px',
+                          borderRadius: 980,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          background: theme.buttonPrimaryBg,
+                          color: theme.buttonPrimaryText,
+                          border: 'none',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {savingSettings ? 'Saving...' : 'Save Filament Prices'}
+                      </button>
+                    </div>
                   </div>
 
                   {isAddFilamentOpen && (
@@ -3121,7 +3214,10 @@ export default function AdminDashboard({
                               <input
                                 type="text"
                                 value={data.name || key}
-                                onChange={e => setMaterials({ ...materials, [key]: { ...data, name: e.target.value } })}
+                                onChange={e => {
+                                  markPricingDirty();
+                                  setMaterials({ ...materials, [key]: { ...data, name: e.target.value } });
+                                }}
                                 style={{ width: 140, padding: '4px 8px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                               />
                             </td>
@@ -3130,7 +3226,20 @@ export default function AdminDashboard({
                                 precision={3}
                                 showPreviewBadge={false}
                                 value={data.selling_rate}
-                                onValueChange={val => setMaterials({ ...materials, [key]: { ...data, selling_rate: val } })}
+                                onValueChange={val => {
+                                  markPricingDirty();
+                                  setMaterials({ ...materials, [key]: { ...data, selling_rate: val } });
+                                  if (key === 'pla' && Number(val) > 0) {
+                                    setCmsData(prev => ({ ...prev, price_per_gram: val }));
+                                  }
+                                }}
+                                onCommit={val => {
+                                  const prevSaved = Number(savedMaterialsRef.current?.[key]?.selling_rate);
+                                  if (Number(val) !== prevSaved) {
+                                    const updated = { ...materials, [key]: { ...data, selling_rate: val } };
+                                    handleSaveFinancials(null, updated);
+                                  }
+                                }}
                                 style={{ width: 90, padding: '4px 8px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                               />
                             </td>
@@ -3139,7 +3248,17 @@ export default function AdminDashboard({
                                 precision={3}
                                 showPreviewBadge={false}
                                 value={data.cost}
-                                onValueChange={val => setMaterials({ ...materials, [key]: { ...data, cost: val } })}
+                                onValueChange={val => {
+                                  markPricingDirty();
+                                  setMaterials({ ...materials, [key]: { ...data, cost: val } });
+                                }}
+                                onCommit={val => {
+                                  const prevSaved = Number(savedMaterialsRef.current?.[key]?.cost);
+                                  if (Number(val) !== prevSaved) {
+                                    const updated = { ...materials, [key]: { ...data, cost: val } };
+                                    handleSaveFinancials(null, updated);
+                                  }
+                                }}
                                 style={{ width: 90, padding: '4px 8px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                               />
                             </td>

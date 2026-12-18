@@ -110,14 +110,14 @@ export function parseFilamentCatalog(rawMaterials, rawWhyText = '', studentRate 
         if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
           const normalized = {};
           Object.entries(parsed).forEach(([k, v]) => {
-            let sellingRate = Number(v.selling_rate) || studentRate || 3.5;
-            if ((k === 'pla' || k === 'pla_plus') && sellingRate <= 2.0) {
-              sellingRate = Math.max(sellingRate, studentRate || 3.5);
+            let sellingRate = Number(v.selling_rate);
+            if (!Number.isFinite(sellingRate) || sellingRate <= 0) {
+              sellingRate = Number(studentRate) || 3.5;
             }
             normalized[k] = {
               name: v.name || k,
               selling_rate: sellingRate,
-              cost: Number(v.cost) || 0.66,
+              cost: Number.isFinite(Number(v.cost)) ? Number(v.cost) : 0.66,
               in_stock: v.in_stock !== false
             };
           });
@@ -156,27 +156,35 @@ export function parseFilamentCatalog(rawMaterials, rawWhyText = '', studentRate 
         const isStandard = ['pla', 'pla_plus', 'petg', 'abs', 'tpu', 'carbon_fiber'].includes(normKey);
         const key = isStandard ? normKey : cleanName.toLowerCase().replace(/[^a-z0-9]/g, '_');
         const def = DEFAULT_MATERIAL_RATES[key] || DEFAULT_MATERIAL_RATES[normKey] || DEFAULT_MATERIAL_RATES.pla;
-        let parsedRate = rateMatch ? parseFloat(rateMatch[1]) : (def.selling_rate || studentRate || 3.5);
-        if ((key === 'pla' || key === 'pla_plus' || normKey === 'pla' || normKey === 'pla_plus') && parsedRate <= 2.0) {
-          parsedRate = Math.max(parsedRate, studentRate || 3.5);
-        }
+        const parsedRateRaw = rateMatch ? parseFloat(rateMatch[1]) : NaN;
+        const parsedRate = Number.isFinite(parsedRateRaw) && parsedRateRaw > 0
+          ? parsedRateRaw
+          : (def.selling_rate || studentRate || 3.5);
+        const parsedCostRaw = costMatch ? parseFloat(costMatch[1]) : NaN;
+        const parsedCost = Number.isFinite(parsedCostRaw) && parsedCostRaw >= 0
+          ? parsedCostRaw
+          : (def.cost || 0.66);
         result[key] = {
           name: cleanName,
           selling_rate: parsedRate,
-          cost: costMatch ? parseFloat(costMatch[1]) : (def.cost || 0.66),
+          cost: parsedCost,
           in_stock: !isRestocking
         };
       });
 
-      // Ensure standard PLA is present if not explicitly included
-      if (!result.pla && !names.some(n => n.toLowerCase() === 'pla')) {
-        result.pla = { ...DEFAULT_MATERIAL_RATES.pla };
+      if (Object.keys(result).length > 0) {
+        return result;
       }
-      return result;
     }
   }
 
   return { ...DEFAULT_MATERIAL_RATES };
+}
+
+function formatCatalogNumber(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '0.00';
+  return num.toFixed(3).replace(/0$/, '');
 }
 
 /**
@@ -189,10 +197,10 @@ export function serializeFilamentCatalog(materials) {
     .map(m => {
       const parts = [m.name];
       if (m.selling_rate !== undefined && m.selling_rate !== null) {
-        parts.push(`[rate:${Number(m.selling_rate).toFixed(2)}]`);
+        parts.push(`[rate:${formatCatalogNumber(m.selling_rate)}]`);
       }
       if (m.cost !== undefined && m.cost !== null) {
-        parts.push(`[cost:${Number(m.cost).toFixed(2)}]`);
+        parts.push(`[cost:${formatCatalogNumber(m.cost)}]`);
       }
       if (m.in_stock === false) {
         parts.push(`[restocking]`);

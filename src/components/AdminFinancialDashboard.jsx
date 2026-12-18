@@ -6,7 +6,8 @@ import {
   calculateOrderQuote,
   calculatePartnerDistributions,
   calculateBreakEvenMetrics,
-  normalizeMaterialKey
+  normalizeMaterialKey,
+  parseFilamentCatalog
 } from '../utils/pricingEngine';
 
 export default function AdminFinancialDashboard({
@@ -62,18 +63,17 @@ export default function AdminFinancialDashboard({
           localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(sData));
         }
 
-        const { data: mData } = await supabase.from('material_rates').select('*');
-        if (isMounted && mData && mData.length > 0) {
-          const mapped = {};
-          mData.forEach(m => {
-            mapped[m.material_key] = {
-              name: m.display_name,
-              selling_rate: Number(m.selling_rate_per_gram),
-              cost: Number(m.cost_per_gram)
-            };
-          });
-          setMaterialRates(prev => ({ ...prev, ...mapped }));
-          localStorage.setItem('etba3ly_material_rates', JSON.stringify(mapped));
+        const { data: cfgData } = await supabase
+          .from('site_config')
+          .select('materials, why_text, price_per_gram')
+          .eq('id', 1)
+          .maybeSingle();
+        if (isMounted && cfgData && cfgData.materials) {
+          const parsed = parseFilamentCatalog(cfgData.materials, cfgData.why_text, Number(cfgData.price_per_gram) || 3.5);
+          if (parsed && Object.keys(parsed).length > 0) {
+            setMaterialRates(parsed);
+            localStorage.setItem('etba3ly_material_rates', JSON.stringify(parsed));
+          }
         }
       } catch (err) {
         console.warn('Could not load remote pricing settings, using local cache:', err);
