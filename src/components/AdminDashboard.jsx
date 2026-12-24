@@ -228,7 +228,8 @@ function getOrderPaymentInfo(order) {
   return { status: 'unpaid', paidAmount: 0 };
 }
 
-let optionalOrderColsSupported = true;
+let depositColsSupported = true;
+let paymentStatusColsSupported = true;
 
 function isMissingOrderColumnError(err) {
   return Boolean(
@@ -764,11 +765,12 @@ export default function AdminDashboard({
     return () => { isMounted = false; };
   }, [supabase, configLoaded, config?.materials, config?.why_text, config?.pricing_config, config?.price_per_gram]);
 
-  // Keep selected order synced when orders list updates & auto-detect optional columns
+  // Keep selected order synced when orders list updates & auto-detect optional columns independently
   useEffect(() => {
     const persistedRows = orders.filter(o => isPersistedOrderId(o.id));
-    if (persistedRows.length > 0 && !persistedRows.some(o => Object.prototype.hasOwnProperty.call(o, 'deposit_required'))) {
-      optionalOrderColsSupported = false;
+    if (persistedRows.length > 0) {
+      depositColsSupported = persistedRows.some(o => Object.prototype.hasOwnProperty.call(o, 'deposit_required'));
+      paymentStatusColsSupported = persistedRows.some(o => Object.prototype.hasOwnProperty.call(o, 'payment_status'));
     }
     if (selectedOrder) {
       const fresh =
@@ -874,15 +876,15 @@ export default function AdminDashboard({
       if (supabase) {
         const baseUpdate = { totalprice: newPrice, notes: updatedNotes };
         let error = null;
-        if (optionalOrderColsSupported) {
+        if (depositColsSupported) {
           const fullUpdate = {
             ...baseUpdate,
             deposit_required: newDeposit,
-            remaining_balance: newRemaining
+            remaining_balance: priceUpdates.remaining_balance
           };
           ({ error } = await supabase.from('orders').update(fullUpdate).eq('id', order.id));
           if (isMissingOrderColumnError(error)) {
-            optionalOrderColsSupported = false;
+            depositColsSupported = false;
             ({ error } = await supabase.from('orders').update(baseUpdate).eq('id', order.id));
           }
         } else {
@@ -1037,10 +1039,10 @@ export default function AdminDashboard({
     try {
       if (supabase) {
         let updateErr = null;
-        if (optionalOrderColsSupported) {
+        if (depositColsSupported) {
           ({ error: updateErr } = await supabase.from('orders').update(dbPayload).eq('id', id));
           if (isMissingOrderColumnError(updateErr)) {
-            optionalOrderColsSupported = false;
+            depositColsSupported = false;
             ({ error: updateErr } = await supabase.from('orders').update(basePayload).eq('id', id));
           }
         } else {
@@ -1115,7 +1117,7 @@ export default function AdminDashboard({
 
     try {
       if (supabase) {
-        if (optionalOrderColsSupported) {
+        if (paymentStatusColsSupported && depositColsSupported) {
           const { error: fullError } = await supabase.from('orders').update({
             payment_status: validStatus,
             paid_amount: paidAmount,
@@ -1126,8 +1128,27 @@ export default function AdminDashboard({
 
           if (fullError) {
             if (isMissingOrderColumnError(fullError)) {
-              optionalOrderColsSupported = false;
+              paymentStatusColsSupported = false;
             }
+            const { error: depositErr } = await supabase.from('orders').update({
+              deposit_paid: paidAmount,
+              remaining_balance: remainingBalance,
+              notes: updatedNotes
+            }).eq('id', orderId);
+            if (depositErr) {
+              if (isMissingOrderColumnError(depositErr)) depositColsSupported = false;
+              const { error: fallbackErr } = await supabase.from('orders').update({ notes: updatedNotes }).eq('id', orderId);
+              if (fallbackErr) throw fallbackErr;
+            }
+          }
+        } else if (depositColsSupported) {
+          const { error: depositErr } = await supabase.from('orders').update({
+            deposit_paid: paidAmount,
+            remaining_balance: remainingBalance,
+            notes: updatedNotes
+          }).eq('id', orderId);
+          if (depositErr) {
+            if (isMissingOrderColumnError(depositErr)) depositColsSupported = false;
             const { error: fallbackErr } = await supabase.from('orders').update({ notes: updatedNotes }).eq('id', orderId);
             if (fallbackErr) throw fallbackErr;
           }
@@ -1378,12 +1399,12 @@ export default function AdminDashboard({
       let insertedRow = null;
       if (supabase) {
         let insertErr = null;
-        if (optionalOrderColsSupported) {
+        if (depositColsSupported) {
           const res = await supabase.from('orders').insert([dbPayload]).select().single();
           insertedRow = res.data || null;
           insertErr = res.error;
           if (isMissingOrderColumnError(insertErr)) {
-            optionalOrderColsSupported = false;
+            depositColsSupported = false;
             const retry = await supabase.from('orders').insert([basePayload]).select().single();
             insertedRow = retry.data || null;
             insertErr = retry.error;
