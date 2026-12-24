@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   DEFAULT_PRICING_SETTINGS,
   DEFAULT_MATERIAL_RATES,
@@ -6,8 +6,15 @@ import {
   calculateOrderQuote,
   calculatePartnerDistributions,
   calculateBreakEvenMetrics,
-  normalizeMaterialKey
+  normalizeMaterialKey,
+  parseFilamentCatalog
 } from '../utils/pricingEngine';
+import {
+  extractSiteConfigMeta,
+  saveSiteConfigPatch,
+  isOptionalTableAvailable,
+  markOptionalTableResult
+} from '../utils/siteConfigPersistence';
 
 export default function AdminFinancialDashboard({
   orders = [],
@@ -32,6 +39,7 @@ export default function AdminFinancialDashboard({
   });
 
   const [saving, setSaving] = useState(false);
+  const siteConfigRef = useRef(null);
 
   // Interactive Break-Even Simulator State
   const [simPrinterCost, setSimPrinterCost] = useState(40000);
@@ -56,24 +64,37 @@ export default function AdminFinancialDashboard({
 
     async function loadRemoteSettings() {
       try {
-        const { data: sData } = await supabase.from('pricing_settings').select('*').limit(1).maybeSingle();
-        if (isMounted && sData) {
-          setSettings(prev => ({ ...prev, ...sData }));
-          localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(sData));
+        const { data: cfgData } = await supabase
+          .from('site_config')
+          .select('*')
+          .eq('id', 1)
+          .maybeSingle();
+
+        if (isMounted && cfgData) {
+          siteConfigRef.current = cfgData;
+          const { pricingConfig } = extractSiteConfigMeta(cfgData);
+          if (pricingConfig && typeof pricingConfig === 'object') {
+            setSettings(prev => ({ ...prev, ...pricingConfig }));
+            localStorage.setItem('etba3ly_pricing_settings', JSON.stringify({ ...DEFAULT_PRICING_SETTINGS, ...pricingConfig }));
+          }
+          if (cfgData.materials) {
+            const parsed = parseFilamentCatalog(cfgData.materials, cfgData.why_text, Number(cfgData.price_per_gram) || 3.5);
+            if (parsed && Object.keys(parsed).length > 0) {
+              setMaterialRates(parsed);
+              localStorage.setItem('etba3ly_material_rates', JSON.stringify(parsed));
+            }
+          }
         }
 
-        const { data: mData } = await supabase.from('material_rates').select('*');
-        if (isMounted && mData && mData.length > 0) {
-          const mapped = {};
-          mData.forEach(m => {
-            mapped[m.material_key] = {
-              name: m.display_name,
-              selling_rate: Number(m.selling_rate_per_gram),
-              cost: Number(m.cost_per_gram)
-            };
-          });
-          setMaterialRates(prev => ({ ...prev, ...mapped }));
-          localStorage.setItem('etba3ly_material_rates', JSON.stringify(mapped));
+        const hasSiteConfigPricingCol = Boolean(cfgData && Object.prototype.hasOwnProperty.call(cfgData, 'pricing_config'));
+        const hasEmbeddedPricing = Boolean(cfgData && extractSiteConfigMeta(cfgData).pricingConfig);
+        if (!hasSiteConfigPricingCol && !hasEmbeddedPricing && isOptionalTableAvailable('pricing_settings')) {
+          const { data: sData, error: sError, status: sStatus } = await supabase.from('pricing_settings').select('*').limit(1).maybeSingle();
+          markOptionalTableResult('pricing_settings', { error: sError, status: sStatus });
+          if (isMounted && sData) {
+            setSettings(prev => ({ ...prev, ...sData }));
+            localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(sData));
+          }
         }
       } catch (err) {
         console.warn('Could not load remote pricing settings, using local cache:', err);
@@ -93,11 +114,21 @@ export default function AdminFinancialDashboard({
       localStorage.setItem('etba3ly_material_rates', JSON.stringify(materialRates));
 
       if (supabase) {
-        await supabase.from('pricing_settings').upsert({
-          id: 'default',
-          ...settings,
-          updated_at: new Date().toISOString()
-        });
+        const res = await saveSiteConfigPatch(supabase, siteConfigRef.current || {}, {}, { pricingConfig: settings });
+        if (res.config) {
+          siteConfigRef.current = res.config;
+        }
+        const hasSiteConfigPricingCol = Boolean(
+          siteConfigRef.current && Object.prototype.hasOwnProperty.call(siteConfigRef.current, 'pricing_config')
+        );
+        if ((!hasSiteConfigPricingCol || !res.ok) && isOptionalTableAvailable('pricing_settings')) {
+          const { error: psError, status: psStatus } = await supabase.from('pricing_settings').upsert({
+            id: 'default',
+            ...settings,
+            updated_at: new Date().toISOString()
+          });
+          markOptionalTableResult('pricing_settings', { error: psError, status: psStatus });
+        }
       }
 
       addToast('Financial parameters saved successfully', 'success');

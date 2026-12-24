@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   DEFAULT_PRICING_SETTINGS,
   DEFAULT_MATERIAL_RATES,
@@ -10,14 +10,25 @@ import {
   parseFilamentCatalog,
   getColorHex
 } from '../utils/pricingEngine';
-import GalleryStudioUploader from '../utils/GalleryStudioUploader';
 import DeviceLiveTelemetry from './DeviceLiveTelemetry';
+import AdminStoreManager from './AdminStoreManager';
 import { usePrinterLiveMonitor } from '../utils/usePrinterLiveMonitor';
 import { DEVICE_TELEMETRY_SETUP_SQL } from '../utils/printerCloudSync';
 import MathNumberInput from './MathNumberInput';
 import { evaluateMathExpression } from '../utils/mathExpression';
 import { parseOrderFiles } from '../utils/orderFiles';
 import { getCleanCustomerNotes, setCustomerNotesInNotes } from '../utils/orderNotes';
+import {
+  extractSiteConfigMeta,
+  stripSiteConfigMeta,
+  saveSiteConfigPatch,
+  isOptionalTableAvailable,
+  markOptionalTableResult
+} from '../utils/siteConfigPersistence';
+import {
+  resolveSignedInPartner,
+  canViewDeviceFinancials
+} from '../utils/partnerVisibility';
 
 // ─────────────────────────────────────────────────────────────
 // Minimalist Apple HIG Icons (1.5px Stroke, SVG Monochrome)
@@ -26,6 +37,12 @@ const Icons = {
   Apple: () => (
     <svg viewBox="0 0 170 170" width="16" height="16" fill="currentColor">
       <path d="M150.37 130.25c-2.45 5.66-5.35 10.87-8.71 15.66-4.58 6.53-8.33 11.05-11.22 13.56-4.48 4.12-9.28 6.23-14.42 6.35-3.69 0-8.14-1.05-13.32-3.18-5.19-2.12-9.97-3.17-14.34-3.17-4.58 0-9.49 1.05-14.75 3.17-5.26 2.13-9.5 3.24-12.74 3.35-4.35.13-9.16-1.9-14.42-6.08-3.7-3.04-7.59-7.71-11.66-14.01-6.19-9.68-11.08-20.73-14.67-33.15-3.59-12.43-5.39-24.16-5.39-35.18 0-14.89 3.82-27.18 11.45-36.87 7.63-9.69 17.15-14.68 28.56-14.97 4.58 0 9.78 1.15 15.6 3.44 5.82 2.29 9.54 3.49 11.16 3.6 2.01-.22 5.86-1.46 11.55-3.71 5.69-2.26 10.74-3.32 15.16-3.18 11.43.53 20.89 4.67 28.37 12.43-10.03 6.1-15 14.62-14.91 25.56.09 8.64 3.37 16.03 9.85 22.18 6.47 6.14 14.05 9.77 22.73 10.88-2.35 6.94-5.35 14.39-8.99 22.36zM119.22 31.84c0-7.39 2.65-14.35 7.96-20.87 5.3-6.53 11.83-10.45 19.57-11.78.22 1.1.33 2.1.33 3 0 7.39-2.73 14.36-8.2 20.91-5.46 6.55-12.01 10.33-19.66 11.34-.1-.88-.15-1.78-.15-2.71z"/>
+    </svg>
+  ),
+  Lock: () => (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
     </svg>
   ),
   Orders: () => (
@@ -211,6 +228,23 @@ function getOrderPaymentInfo(order) {
   return { status: 'unpaid', paidAmount: 0 };
 }
 
+let optionalOrderColsSupported = true;
+
+function isMissingOrderColumnError(err) {
+  return Boolean(
+    err &&
+    (err.code === '42703' ||
+      err.code === 'PGRST204' ||
+      /column|schema cache/i.test(err.message || ''))
+  );
+}
+
+function isPersistedOrderId(id) {
+  if (id === null || id === undefined) return false;
+  const s = String(id).trim();
+  return s !== '' && s !== 'undefined' && s !== 'null' && !s.startsWith('ETB-');
+}
+
 function setOrderPaymentInNotes(notes, status, paidAmount = 0) {
   const clean = (notes || '').replace(/\[PAYMENT:[^\]]+\]/gi, '').trim();
   const amt = parseFloat(paidAmount) || 0;
@@ -331,8 +365,32 @@ export default function AdminDashboard({
   isTestingEmail = false,
   triggerOrderEmail = null,
   materials: propMaterials,
-  setMaterials: propSetMaterials
+  setMaterials: propSetMaterials,
+  configLoaded = true,
+  storeConfig = null,
+  onSaveStoreConfig = null,
+  adminEmail = ''
 }) {
+  const [resolvedAdminEmail, setResolvedAdminEmail] = useState(() => String(adminEmail || '').trim());
+
+  useEffect(() => {
+    if (adminEmail && String(adminEmail).trim()) {
+      setResolvedAdminEmail(String(adminEmail).trim());
+      return;
+    }
+    let active = true;
+    if (supabase?.auth?.getUser) {
+      supabase.auth.getUser().then(({ data }) => {
+        if (active && data?.user?.email) {
+          setResolvedAdminEmail(String(data.user.email).trim());
+        }
+      }).catch(() => {});
+    }
+    return () => { active = false; };
+  }, [adminEmail, supabase]);
+
+  const signedInPartner = useMemo(() => resolveSignedInPartner(resolvedAdminEmail), [resolvedAdminEmail]);
+
   // Mobile Viewport Detection for clean responsive layouts on phones
   const [isMobile, setIsMobile] = useState(() => (typeof window !== 'undefined' ? window.innerWidth < 768 : false));
 
@@ -433,6 +491,7 @@ export default function AdminDashboard({
   // Selected Order for Apple Inspector Slide-out Sheet
   const [selectedOrder, setSelectedOrder] = useState(null);
   const [inspectorTab, setInspectorTab] = useState('overview'); // 'overview' | 'specs' | 'payment'
+  const [editingOrderTotalId, setEditingOrderTotalId] = useState(null);
 
   // Pricing Parameters State
   const [pricingSettings, setPricingSettings] = useState(() => {
@@ -486,11 +545,19 @@ export default function AdminDashboard({
       localStorage.setItem('etba3ly_weekly_grams_goal', String(val));
       localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(updated));
       if (supabase) {
-        await supabase.from('pricing_settings').upsert({
-          id: 'default',
-          ...updated,
-          updated_at: new Date().toISOString()
-        });
+        const res = await saveSiteConfigPatch(supabase, config, {}, { pricingConfig: updated });
+        if (res.config) {
+          setConfig(res.config);
+        }
+        const hasSiteConfigPricingCol = Boolean(config && Object.prototype.hasOwnProperty.call(config, 'pricing_config'));
+        if (!hasSiteConfigPricingCol && isOptionalTableAvailable('pricing_settings')) {
+          const { error: psError, status: psStatus } = await supabase.from('pricing_settings').upsert({
+            id: 'default',
+            ...updated,
+            updated_at: new Date().toISOString()
+          });
+          markOptionalTableResult('pricing_settings', { error: psError, status: psStatus });
+        }
       }
       addToast(`Weekly production goal updated to ${val} g`, 'success');
     } catch (err) {
@@ -504,9 +571,9 @@ export default function AdminDashboard({
       const cached = localStorage.getItem('etba3ly_material_rates');
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (parsed.pla && Number(parsed.pla.selling_rate) <= 2.0) parsed.pla.selling_rate = 3.5;
-        if (parsed.pla_plus && Number(parsed.pla_plus.selling_rate) <= 2.0) parsed.pla_plus.selling_rate = 3.5;
-        return { ...DEFAULT_MATERIAL_RATES, ...parsed };
+        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+          return parsed;
+        }
       }
     } catch {}
     return { ...DEFAULT_MATERIAL_RATES };
@@ -514,6 +581,14 @@ export default function AdminDashboard({
 
   const materials = propMaterials || internalMaterials;
   const setMaterials = propSetMaterials || setInternalMaterials;
+
+  const materialsDirtyRef = useRef(false);
+  const savedMaterialsRef = useRef(materials);
+  const [isPricingDirty, setIsPricingDirty] = useState(false);
+  const markPricingDirty = () => {
+    materialsDirtyRef.current = true;
+    setIsPricingDirty(true);
+  };
 
   const [isAddFilamentOpen, setIsAddFilamentOpen] = useState(false);
   const [newFilament, setNewFilament] = useState({ name: '', selling_rate: 3.0, cost: 0.66 });
@@ -523,7 +598,7 @@ export default function AdminDashboard({
   const [isAddColorOpen, setIsAddColorOpen] = useState(false);
 
   useEffect(() => {
-    if (config && config.colors) {
+    if (config && config.colors && !materialsDirtyRef.current) {
       setColorsList(config.colors.split(',').map(c => c.trim()).filter(Boolean));
     }
   }, [config?.colors]);
@@ -535,7 +610,7 @@ export default function AdminDashboard({
     hero_title: config?.hero_title || "Your Idea.\nMade Real.",
     hero_subtitle: config?.hero_subtitle || "Upload your 3D design, pick your material, and we'll print it for you - fast, affordable, and right here on campus.",
     why_title: config?.why_title || "Why Print With Us?",
-    why_text: (config?.why_text || "").replace(/\s*<!--RATES_CATALOG:.*?-->/s, '').trim() || "We're students who love making things. Our setup is tuned for speed and precision, so you get your parts fast without breaking the bank. PLA, PETG, ABS, Carbon Fiber, TPU -- we've got what you need.",
+    why_text: stripSiteConfigMeta(config?.why_text) || "We're students who love making things. Our setup is tuned for speed and precision, so you get your parts fast without breaking the bank. PLA, PETG, ABS, Carbon Fiber, TPU -- we've got what you need.",
     price_per_gram: config?.price_per_gram || 3.5,
     whatsapp_number: config?.whatsapp_number || ""
   });
@@ -547,7 +622,7 @@ export default function AdminDashboard({
         hero_title: config.hero_title || "Your Idea.\nMade Real.",
         hero_subtitle: config.hero_subtitle || "Upload your 3D design, pick your material, and we'll print it for you - fast, affordable, and right here on campus.",
         why_title: config.why_title || "Why Print With Us?",
-        why_text: (config.why_text || "").replace(/\s*<!--RATES_CATALOG:.*?-->/s, '').trim(),
+        why_text: stripSiteConfigMeta(config.why_text),
         price_per_gram: config.price_per_gram || 3.5,
         whatsapp_number: config.whatsapp_number || ""
       });
@@ -558,8 +633,11 @@ export default function AdminDashboard({
     if (e) e.preventDefault();
     setSavingCMS(true);
     try {
-      const cleanWhyText = (cmsData.why_text || "").replace(/\s*<!--RATES_CATALOG:.*?-->/s, "").trim();
-      const newRate = parseFloat(cmsData.price_per_gram) || 3.5;
+      const cleanWhyText = stripSiteConfigMeta(cmsData.why_text);
+      const parsedCmsRate = parseFloat(cmsData.price_per_gram);
+      const newRate = Number.isFinite(parsedCmsRate) && parsedCmsRate > 0 ? parsedCmsRate : 3.5;
+      const rateChangedInCms = Math.abs(newRate - (parseFloat(config?.price_per_gram) || 3.5)) > 0.0001;
+
       const updatePayload = {
         hero_title: cmsData.hero_title,
         hero_subtitle: cmsData.hero_subtitle,
@@ -569,34 +647,32 @@ export default function AdminDashboard({
         whatsapp_number: (cmsData.whatsapp_number || "").trim()
       };
 
-      // Synchronize materials so PLA & PLA+ match configured student rate
       const updatedMaterials = { ...materials };
-      if (updatedMaterials.pla) {
+      if (rateChangedInCms && updatedMaterials.pla) {
         updatedMaterials.pla = { ...updatedMaterials.pla, selling_rate: newRate };
-      } else {
+      } else if (!updatedMaterials.pla) {
         updatedMaterials.pla = { name: "PLA", selling_rate: newRate, cost: 0.66, in_stock: true };
-      }
-      if (updatedMaterials.pla_plus) {
-        updatedMaterials.pla_plus = { ...updatedMaterials.pla_plus, selling_rate: newRate };
-      } else {
-        updatedMaterials.pla_plus = { name: "PLA+", selling_rate: newRate, cost: 0.70, in_stock: true };
       }
 
       const materialsString = serializeFilamentCatalog(updatedMaterials);
       updatePayload.materials = materialsString;
 
-      if (supabase) {
-        const { error } = await supabase.from('site_config').update(updatePayload).eq('id', 1);
-        if (error) throw error;
+      const res = await saveSiteConfigPatch(supabase, config, updatePayload);
+      if (!res.ok) {
+        addToast(res.error || 'Failed to save website content', 'error');
+        return;
       }
 
       setMaterials(updatedMaterials);
+      savedMaterialsRef.current = updatedMaterials;
+      materialsDirtyRef.current = false;
+      setIsPricingDirty(false);
       try {
         localStorage.setItem('etba3ly_material_rates', JSON.stringify(updatedMaterials));
-      } catch (err) {}
+      } catch {}
 
-      setConfig(prev => ({ ...prev, ...updatePayload }));
-      addToast('Website content and student rates updated live!', 'success');
+      setConfig(res.config);
+      addToast('Website content and rates updated live!', 'success');
     } catch (err) {
       console.error(err);
       addToast('Failed to save website content: ' + (err.message || err), 'error');
@@ -613,6 +689,7 @@ export default function AdminDashboard({
 
   // Quick Add Order Modal
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
+  const [creatingQuickOrder, setCreatingQuickOrder] = useState(false);
   const [quickOrderErrors, setQuickOrderErrors] = useState({ weightGrams: '', printHours: '', customPrice: '' });
   useEffect(() => {
     if (!isQuickAddOpen) {
@@ -637,49 +714,46 @@ export default function AdminDashboard({
   const [showEmailPreviewModal, setShowEmailPreviewModal] = useState(false);
   const [emailPreviewStatus, setEmailPreviewStatus] = useState('queued');
 
-  // Sync Remote Settings
+  // Sync Remote Settings from site_config (single source of truth)
   useEffect(() => {
     let isMounted = true;
     async function loadRemote() {
       try {
-        if (supabase) {
-          const { data: sData } = await supabase.from('pricing_settings').select('*').limit(1).maybeSingle();
-          if (isMounted && sData) {
-            setPricingSettings(prev => ({ ...prev, ...sData }));
-            localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(sData));
-          }
-          const { data: mData } = await supabase.from('material_rates').select('*');
-          const effectiveStudentRate = parseFloat(config?.price_per_gram) || 3.5;
-          if (isMounted && mData && mData.length > 0) {
-            const mapped = {};
-            mData.forEach(m => {
-              let sRate = Number(m.selling_rate_per_gram);
-              if ((m.material_key === 'pla' || m.material_key === 'pla_plus') && (sRate <= 2.0 || sRate < effectiveStudentRate)) {
-                sRate = effectiveStudentRate;
-              }
-              mapped[m.material_key] = {
-                name: m.display_name,
-                selling_rate: sRate,
-                cost: Number(m.cost_per_gram),
-                in_stock: m.is_active !== false
-              };
-            });
-            setMaterials(prev => ({ ...prev, ...mapped }));
-            localStorage.setItem('etba3ly_material_rates', JSON.stringify(mapped));
-            return;
+        const { pricingConfig } = extractSiteConfigMeta(config);
+        const hasSiteConfigPricingCol = Boolean(config && Object.prototype.hasOwnProperty.call(config, 'pricing_config'));
+        if (isMounted && pricingConfig && typeof pricingConfig === 'object' && !materialsDirtyRef.current) {
+          setPricingSettings(prev => ({ ...prev, ...pricingConfig }));
+          try {
+            localStorage.setItem('etba3ly_pricing_settings', JSON.stringify({ ...DEFAULT_PRICING_SETTINGS, ...pricingConfig }));
+          } catch {}
+        } else if (
+          configLoaded &&
+          !hasSiteConfigPricingCol &&
+          supabase &&
+          !materialsDirtyRef.current &&
+          isOptionalTableAvailable('pricing_settings')
+        ) {
+          try {
+            const { data: sData, error: sError, status: sStatus } = await supabase.from('pricing_settings').select('*').limit(1).maybeSingle();
+            markOptionalTableResult('pricing_settings', { error: sError, status: sStatus });
+            if (isMounted && sData) {
+              setPricingSettings(prev => ({ ...prev, ...sData }));
+              localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(sData));
+            }
+          } catch {
+            // Optional legacy pricing_settings table may not exist
           }
         }
-        if (config && (config.materials || config.why_text)) {
+
+        if (config && (config.materials || config.why_text) && !materialsDirtyRef.current) {
           const effectiveStudentRate = parseFloat(config?.price_per_gram) || 3.5;
           const mapped = parseFilamentCatalog(config.materials, config.why_text, effectiveStudentRate);
           if (isMounted && mapped && Object.keys(mapped).length > 0) {
-            if (mapped.pla && (mapped.pla.selling_rate <= 2.0 || mapped.pla.selling_rate < effectiveStudentRate)) {
-              mapped.pla.selling_rate = effectiveStudentRate;
-            }
-            if (mapped.pla_plus && (mapped.pla_plus.selling_rate <= 2.0 || mapped.pla_plus.selling_rate < effectiveStudentRate)) {
-              mapped.pla_plus.selling_rate = effectiveStudentRate;
-            }
-            setMaterials(prev => ({ ...prev, ...mapped }));
+            setMaterials(mapped);
+            savedMaterialsRef.current = mapped;
+            try {
+              localStorage.setItem('etba3ly_material_rates', JSON.stringify(mapped));
+            } catch {}
           }
         }
       } catch (e) {
@@ -688,12 +762,20 @@ export default function AdminDashboard({
     }
     loadRemote();
     return () => { isMounted = false; };
-  }, [supabase, config?.materials, config?.why_text]);
+  }, [supabase, configLoaded, config?.materials, config?.why_text, config?.pricing_config, config?.price_per_gram]);
 
-  // Keep selected order synced when orders list updates
+  // Keep selected order synced when orders list updates & auto-detect optional columns
   useEffect(() => {
+    const persistedRows = orders.filter(o => isPersistedOrderId(o.id));
+    if (persistedRows.length > 0 && !persistedRows.some(o => Object.prototype.hasOwnProperty.call(o, 'deposit_required'))) {
+      optionalOrderColsSupported = false;
+    }
     if (selectedOrder) {
-      const fresh = orders.find(o => o.id === selectedOrder.id);
+      const fresh =
+        orders.find(o => o.id === selectedOrder.id) ||
+        (selectedOrder.tracking_code
+          ? orders.find(o => o.tracking_code === selectedOrder.tracking_code && isPersistedOrderId(o.id))
+          : null);
       if (fresh) setSelectedOrder(fresh);
     }
   }, [orders]);
@@ -702,22 +784,32 @@ export default function AdminDashboard({
   // Order Actions & Database Sync
   // ─────────────────────────────────────────────────────────────
   const handleUpdateStatus = async (orderId, newStatus) => {
-    const prevOrder = orders.find(o => o.id === orderId) || null;
-    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: newStatus } : o));
-    setSelectedOrder(prev => (prev && prev.id === orderId ? { ...prev, status: newStatus } : prev));
+    const normStatus = String(newStatus || 'queued').toLowerCase().trim();
+    let targetId = orderId;
+    if (!isPersistedOrderId(targetId) && selectedOrder?.tracking_code) {
+      const matched = orders.find(o => o.tracking_code === selectedOrder.tracking_code && isPersistedOrderId(o.id));
+      if (matched) targetId = matched.id;
+    }
+    if (!isPersistedOrderId(targetId)) {
+      addToast('Saving order, please wait a moment', 'info');
+      return;
+    }
+    const prevOrder = orders.find(o => o.id === targetId) || null;
+    setOrders(prev => prev.map(o => o.id === targetId ? { ...o, status: normStatus } : o));
+    setSelectedOrder(prev => (prev && (prev.id === targetId || (prevOrder?.tracking_code && prev.tracking_code === prevOrder.tracking_code)) ? { ...prev, id: targetId, status: normStatus } : prev));
     try {
       if (supabase) {
-        const { error } = await supabase.from('orders').update({ status: newStatus }).eq('id', orderId);
+        const { error } = await supabase.from('orders').update({ status: normStatus }).eq('id', targetId);
         if (error) throw error;
       }
-      if (triggerOrderEmail && prevOrder && prevOrder.status !== newStatus) {
-        const emailResult = await triggerOrderEmail('UPDATE', { ...prevOrder, status: newStatus }, prevOrder);
+      if (triggerOrderEmail && prevOrder && prevOrder.status !== normStatus) {
+        const emailResult = await triggerOrderEmail('UPDATE', { ...prevOrder, status: normStatus }, prevOrder);
         if (emailResult?.success && prevOrder.email) {
-          addToast(`Status updated: ${newStatus} (email notification sent)`, 'info');
+          addToast(`Status updated: ${normStatus} (email notification sent)`, 'info');
           return;
         }
       }
-      addToast(`Status updated: ${newStatus}`, 'info');
+      addToast(`Status updated: ${normStatus}`, 'info');
     } catch (err) {
       console.error('Status update failed:', err);
       addToast('Status update failed', 'error');
@@ -726,6 +818,10 @@ export default function AdminDashboard({
   };
 
   const handleAssignPrinter = async (orderId, printerName) => {
+    if (!isPersistedOrderId(orderId)) {
+      addToast('Saving order, please wait a moment', 'info');
+      return;
+    }
     const targetOrder = orders.find(o => o.id === orderId);
     if (!targetOrder) return;
     const updatedNotes = setPrinterInNotes(targetOrder.notes, printerName);
@@ -746,13 +842,28 @@ export default function AdminDashboard({
 
   const handleUpdateOrderPrice = async (order, nextPrice) => {
     if (!order) return;
-    const { totalPrice: newPrice, deposit: newDeposit, remaining: newRemaining, notes: updatedNotes } = setDepositAndBalanceInNotes(order.notes, nextPrice);
+    if (!isPersistedOrderId(order.id)) {
+      addToast('Saving order, please wait a moment', 'info');
+      return;
+    }
+    const { totalPrice: newPrice, deposit: newDeposit, remaining: newRemaining, notes: syncedNotes } = setDepositAndBalanceInNotes(order.notes, nextPrice);
+    const payInfo = getOrderPaymentInfo(order);
+    let updatedNotes = syncedNotes;
+    let clampedPaidAmount = payInfo.paidAmount;
+    if (payInfo.status === 'partial' && payInfo.paidAmount > newPrice) {
+      clampedPaidAmount = newPrice;
+      updatedNotes = setOrderPaymentInNotes(updatedNotes, 'partial', clampedPaidAmount);
+    } else if (payInfo.status === 'paid' && payInfo.paidAmount > newPrice) {
+      clampedPaidAmount = newPrice;
+      updatedNotes = setOrderPaymentInNotes(updatedNotes, 'paid', clampedPaidAmount);
+    }
 
     const priceUpdates = {
       totalprice: newPrice,
       notes: updatedNotes,
       deposit_required: newDeposit,
-      remaining_balance: newRemaining,
+      remaining_balance: payInfo.status === 'unpaid' ? newPrice : Math.max(0, newPrice - clampedPaidAmount),
+      ...(payInfo.paidAmount !== clampedPaidAmount ? { paid_amount: clampedPaidAmount, deposit_paid: clampedPaidAmount } : {}),
       price_locked: true
     };
 
@@ -761,18 +872,21 @@ export default function AdminDashboard({
 
     try {
       if (supabase) {
-        const fullUpdate = {
-          totalprice: newPrice,
-          notes: updatedNotes,
-          deposit_required: newDeposit,
-          remaining_balance: newRemaining
-        };
-        let { error } = await supabase.from('orders').update(fullUpdate).eq('id', order.id);
-        if (error && (error.code === '42703' || /column|schema cache/i.test(error.message || ''))) {
-          ({ error } = await supabase.from('orders').update({
-            totalprice: newPrice,
-            notes: updatedNotes
-          }).eq('id', order.id));
+        const baseUpdate = { totalprice: newPrice, notes: updatedNotes };
+        let error = null;
+        if (optionalOrderColsSupported) {
+          const fullUpdate = {
+            ...baseUpdate,
+            deposit_required: newDeposit,
+            remaining_balance: newRemaining
+          };
+          ({ error } = await supabase.from('orders').update(fullUpdate).eq('id', order.id));
+          if (isMissingOrderColumnError(error)) {
+            optionalOrderColsSupported = false;
+            ({ error } = await supabase.from('orders').update(baseUpdate).eq('id', order.id));
+          }
+        } else {
+          ({ error } = await supabase.from('orders').update(baseUpdate).eq('id', order.id));
         }
         if (error) throw error;
       }
@@ -868,6 +982,10 @@ export default function AdminDashboard({
     }
 
     const { id, name, phone, ordername, material, weightgrams, printhours, totalprice, delivery_mode, printer, tier, layerHeight, infill, supports, customerNotes } = editingOrderData;
+    if (!isPersistedOrderId(id)) {
+      addToast('Saving order, please wait a moment', 'info');
+      return;
+    }
     const priceEval = evaluateMathExpression(totalprice, { precision: 2 });
     const resolvedPrice = priceEval.ok ? priceEval.value : Math.max(0, Number(totalprice) || 0);
 
@@ -880,9 +998,15 @@ export default function AdminDashboard({
       .replace(/\[Time:[^\]]+\]/gi, '')
       .replace(/\[Mode:[^\]]+\]/gi, '')
       .trim();
-    updatedNotes = `${updatedNotes} [DELIVERY:${delivery_mode || 'pickup'}] [HOURS:${printhours || 1}]`.trim();
-    const depositSync = setDepositAndBalanceInNotes(updatedNotes, resolvedPrice);
+    const depositSync = setDepositAndBalanceInNotes(
+      `${updatedNotes} [DELIVERY:${delivery_mode || 'pickup'}] [HOURS:${printhours || 1}]`.trim(),
+      resolvedPrice
+    );
     updatedNotes = setCustomerNotesInNotes(depositSync.notes, customerNotes);
+    const payInfo = getOrderPaymentInfo(currentOrder);
+    if ((payInfo.status === 'partial' || payInfo.status === 'paid') && payInfo.paidAmount > depositSync.totalPrice) {
+      updatedNotes = setOrderPaymentInNotes(updatedNotes, payInfo.status, depositSync.totalPrice);
+    }
 
     const basePayload = {
       name,
@@ -912,8 +1036,14 @@ export default function AdminDashboard({
 
     try {
       if (supabase) {
-        let { error: updateErr } = await supabase.from('orders').update(dbPayload).eq('id', id);
-        if (updateErr && (updateErr.code === '42703' || /column|schema cache/i.test(updateErr.message || ''))) {
+        let updateErr = null;
+        if (optionalOrderColsSupported) {
+          ({ error: updateErr } = await supabase.from('orders').update(dbPayload).eq('id', id));
+          if (isMissingOrderColumnError(updateErr)) {
+            optionalOrderColsSupported = false;
+            ({ error: updateErr } = await supabase.from('orders').update(basePayload).eq('id', id));
+          }
+        } else {
           ({ error: updateErr } = await supabase.from('orders').update(basePayload).eq('id', id));
         }
         if (updateErr) throw updateErr;
@@ -928,6 +1058,10 @@ export default function AdminDashboard({
   };
 
   const handleDeleteOrder = async (orderId) => {
+    if (!isPersistedOrderId(orderId)) {
+      addToast('Saving order, please wait a moment', 'info');
+      return;
+    }
     if (!window.confirm(`Permanently delete order #${String(orderId).slice(0, 8)}?`)) return;
     setOrders(prev => prev.filter(o => o.id !== orderId));
     if (selectedOrder?.id === orderId) setSelectedOrder(null);
@@ -944,6 +1078,10 @@ export default function AdminDashboard({
   };
 
   const handleUpdatePaymentStatus = async (orderId, targetStatus) => {
+    if (!isPersistedOrderId(orderId)) {
+      addToast('Saving order, please wait a moment', 'info');
+      return;
+    }
     const targetOrder = orders.find(o => o.id === orderId) || selectedOrder;
     if (!targetOrder) return;
 
@@ -955,7 +1093,7 @@ export default function AdminDashboard({
     if (validStatus === 'paid') {
       paidAmount = totalPrice;
     } else if (validStatus === 'partial') {
-      paidAmount = depositReq;
+      paidAmount = Math.min(totalPrice, depositReq);
     } else {
       paidAmount = 0;
     }
@@ -977,27 +1115,25 @@ export default function AdminDashboard({
 
     try {
       if (supabase) {
-        // Primary update including all columns
-        const { error: fullError } = await supabase.from('orders').update({
-          payment_status: validStatus,
-          paid_amount: paidAmount,
-          deposit_paid: paidAmount,
-          remaining_balance: remainingBalance,
-          notes: updatedNotes
-        }).eq('id', orderId);
-
-        if (fullError) {
-          // Schema fallback if custom payment_status column does not exist
-          console.warn('Payment update falling back to core columns:', fullError.message);
-          const { error: coreError } = await supabase.from('orders').update({
+        if (optionalOrderColsSupported) {
+          const { error: fullError } = await supabase.from('orders').update({
+            payment_status: validStatus,
+            paid_amount: paidAmount,
             deposit_paid: paidAmount,
             remaining_balance: remainingBalance,
             notes: updatedNotes
           }).eq('id', orderId);
 
-          if (coreError) {
-            await supabase.from('orders').update({ notes: updatedNotes }).eq('id', orderId);
+          if (fullError) {
+            if (isMissingOrderColumnError(fullError)) {
+              optionalOrderColsSupported = false;
+            }
+            const { error: fallbackErr } = await supabase.from('orders').update({ notes: updatedNotes }).eq('id', orderId);
+            if (fallbackErr) throw fallbackErr;
           }
+        } else {
+          const { error: notesErr } = await supabase.from('orders').update({ notes: updatedNotes }).eq('id', orderId);
+          if (notesErr) throw notesErr;
         }
       }
       const labelMap = { paid: 'Paid', partial: 'Partially Paid', unpaid: 'Unpaid' };
@@ -1033,7 +1169,8 @@ export default function AdminDashboard({
     setMaterials(updated);
     setNewFilament({ name: '', selling_rate: 3.0, cost: 0.66 });
     setIsAddFilamentOpen(false);
-    addToast(`Added ${nameTrimmed}. Click Save to publish live.`, 'success');
+    markPricingDirty();
+    addToast(`Added ${nameTrimmed}. Click Save Filament Prices to publish live.`, 'info');
   };
 
   const handleDeleteFilament = (key, matName) => {
@@ -1041,7 +1178,8 @@ export default function AdminDashboard({
     const updated = { ...materials };
     delete updated[key];
     setMaterials(updated);
-    addToast(`Deleted ${matName}. Click Save to publish live.`, 'info');
+    markPricingDirty();
+    addToast(`Deleted ${matName}. Click Save Filament Prices to publish live.`, 'info');
   };
 
   const handleToggleFilamentStock = (key) => {
@@ -1056,7 +1194,8 @@ export default function AdminDashboard({
       }
     };
     setMaterials(updated);
-    addToast(`${current.name} marked as ${nextStock ? 'In Stock' : 'Restocking Soon'}. Click Save to publish.`, 'info');
+    markPricingDirty();
+    addToast(`${current.name} marked as ${nextStock ? 'In Stock' : 'Restocking Soon'}. Click Save Filament Prices to publish.`, 'info');
   };
 
   const handleAddColor = (e) => {
@@ -1074,7 +1213,8 @@ export default function AdminDashboard({
     setColorsList(updated);
     setNewColorInput('');
     setIsAddColorOpen(false);
-    addToast(`Added ${trimmed}. Click Save Parameters to publish live.`, 'success');
+    markPricingDirty();
+    addToast(`Added ${trimmed}. Click Save Parameters to publish live.`, 'info');
   };
 
   const handleDeleteColor = (colorToDelete) => {
@@ -1084,68 +1224,84 @@ export default function AdminDashboard({
     }
     const updated = colorsList.filter(c => c !== colorToDelete);
     setColorsList(updated);
+    markPricingDirty();
     addToast(`Removed ${colorToDelete}. Click Save Parameters to publish live.`, 'info');
   };
 
-  const handleSaveFinancials = async (e) => {
+  const handleSaveFinancials = async (e, overrideMaterials = null) => {
     if (e) e.preventDefault();
     setSavingSettings(true);
     try {
+      const nextMaterials = overrideMaterials || materials;
       localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(pricingSettings));
-      localStorage.setItem('etba3ly_material_rates', JSON.stringify(materials));
+      localStorage.setItem('etba3ly_material_rates', JSON.stringify(nextMaterials));
 
-      const materialsString = serializeFilamentCatalog(materials);
+      const materialsString = serializeFilamentCatalog(nextMaterials);
       const colorsString = colorsList.join(', ');
-      const cleanWhy = (config.why_text || '').replace(/\s*<!--RATES_CATALOG:.*?-->/s, '').trim();
+      const activeStudentRate =
+        Number(nextMaterials.pla?.selling_rate) > 0
+          ? Number(nextMaterials.pla.selling_rate)
+          : (parseFloat(cmsData.price_per_gram) || 3.5);
 
-      let cloudSuccess = false;
-      let cloudErrorMsg = null;
-
-      if (supabase) {
-        const studentRate = materials.pla?.selling_rate || parseFloat(cmsData.price_per_gram) || 3.5;
-        const { data, error } = await supabase.from('site_config').update({
+      const res = await saveSiteConfigPatch(
+        supabase,
+        config,
+        {
           materials: materialsString,
           colors: colorsString,
-          why_text: cleanWhy,
-          price_per_gram: studentRate
-        }).eq('id', 1).select();
+          price_per_gram: activeStudentRate
+        },
+        { pricingConfig: pricingSettings }
+      );
 
-        if (error) {
-          cloudErrorMsg = error.message;
-        } else if (data && data.length > 0) {
-          cloudSuccess = true;
+      const hasSiteConfigPricingCol = Boolean(config && Object.prototype.hasOwnProperty.call(config, 'pricing_config'));
+      const siteConfigStoresMaterials = Boolean(res.ok && config?.materials !== undefined);
+      if (supabase && (!hasSiteConfigPricingCol || !res.ok)) {
+        if (isOptionalTableAvailable('pricing_settings')) {
+          try {
+            const { error: psError, status: psStatus } = await supabase.from('pricing_settings').upsert({
+              id: 'default',
+              ...pricingSettings,
+              updated_at: new Date().toISOString()
+            });
+            markOptionalTableResult('pricing_settings', { error: psError, status: psStatus });
+          } catch {}
         }
 
-        try {
-          await supabase.from('pricing_settings').upsert({
-            id: 'default',
-            ...pricingSettings,
-            updated_at: new Date().toISOString()
-          });
-        } catch (e) {}
+        if (!siteConfigStoresMaterials && isOptionalTableAvailable('material_rates')) {
+          try {
+            const rows = Object.entries(nextMaterials).map(([material_key, mat]) => ({
+              material_key,
+              display_name: mat.name || material_key,
+              selling_rate_per_gram: Number(mat.selling_rate) || 0,
+              cost_per_gram: Number(mat.cost) || 0,
+              is_active: mat.in_stock !== false,
+              updated_at: new Date().toISOString()
+            }));
+            if (rows.length > 0) {
+              const { error: mrError, status: mrStatus } = await supabase.from('material_rates').upsert(rows, { onConflict: 'material_key' });
+              markOptionalTableResult('material_rates', { error: mrError, status: mrStatus });
+            }
+          } catch {}
+        }
       }
 
-      const activeStudentRate = materials.pla?.selling_rate || parseFloat(cmsData.price_per_gram) || 3.5;
-      setConfig(prev => ({
-        ...prev,
-        materials: materialsString,
-        colors: colorsString,
-        why_text: cleanWhy,
-        price_per_gram: activeStudentRate
-      }));
+      setConfig(res.config);
       setCmsData(prev => ({ ...prev, price_per_gram: activeStudentRate }));
-      setMaterials(materials);
+      setMaterials(nextMaterials);
 
-      if (cloudSuccess) {
-        addToast('Filaments, colors & pricing synced live to ordering website', 'success');
-      } else if (cloudErrorMsg) {
-        addToast(`Saved locally. Cloud sync warning: ${cloudErrorMsg}`, 'info');
-      } else {
-        addToast('Parameters saved locally. Log into Admin account to sync cloud database.', 'info');
+      if (!res.ok) {
+        addToast(res.error || 'Failed to save pricing to cloud database.', 'error');
+        return;
       }
+
+      savedMaterialsRef.current = nextMaterials;
+      materialsDirtyRef.current = false;
+      setIsPricingDirty(false);
+      addToast('Filaments, colors & pricing saved live', 'success');
     } catch (err) {
       console.error('Error saving pricing:', err);
-      addToast('Saved locally: ' + (err.message || err), 'info');
+      addToast('Failed to save pricing: ' + (err.message || err), 'error');
     } finally {
       setSavingSettings(false);
     }
@@ -1153,6 +1309,7 @@ export default function AdminDashboard({
 
   const handleCreateQuickOrder = async (e) => {
     e.preventDefault();
+    if (creatingQuickOrder) return;
     const firstQuickError = quickOrderErrors.weightGrams || quickOrderErrors.printHours || quickOrderErrors.customPrice;
     if (firstQuickError) {
       addToast(firstQuickError, 'error');
@@ -1162,6 +1319,7 @@ export default function AdminDashboard({
     const h = Number(quickOrder.printHours) || 0.5;
     const cleanMatName = Object.values(materials).find(m => m.name.toLowerCase() === String(quickOrder.material || '').toLowerCase())?.name || quickOrder.material || 'PLA';
     const delivery = quickOrder.deliveryMode || 'pickup';
+    const assignedPrinter = quickOrder.printer || 'CC Abdalla';
 
     const calculatedQuote = calculateOrderQuote({
       items: [{ weightGrams: w, printHours: h, materialKey: cleanMatName }],
@@ -1184,7 +1342,7 @@ export default function AdminDashboard({
     const trackingCode = 'ETB-' + Math.random().toString(36).substring(2, 7).toUpperCase();
 
     const qInfo = getOrderQuality(`[PROFILE:${quickOrder.tier || 'standard'}]`);
-    const assignedNotes = setPrinterInNotes('', quickOrder.printer);
+    const assignedNotes = setPrinterInNotes('', assignedPrinter);
     const withQualityNotes = setOrderQualityInNotes(assignedNotes, {
       tier: quickOrder.tier || 'standard',
       layerHeight: qInfo.layerHeight,
@@ -1215,45 +1373,67 @@ export default function AdminDashboard({
       remaining_balance: depositSync.remaining
     };
 
-    const newOrderState = {
-      id: 'ETB-' + Date.now(),
-      ...dbPayload,
-      delivery_mode: delivery,
-      deposit_paid: finalPrice,
-      printhours: h
-    };
-
-    setOrders(prev => [newOrderState, ...prev]);
-    setSelectedOrder(newOrderState);
-    setIsQuickAddOpen(false);
-    setQuickOrder({
-      name: '',
-      phone: '',
-      orderName: '',
-      weightGrams: 30,
-      printHours: 1.5,
-      material: 'pla',
-      printer: 'CC Abdalla',
-      tier: 'standard',
-      customPrice: '',
-      deliveryMode: 'pickup',
-      notes: ''
-    });
-
+    setCreatingQuickOrder(true);
     try {
+      let insertedRow = null;
       if (supabase) {
-        let { error: insertErr } = await supabase.from('orders').insert([dbPayload]);
-        if (insertErr && (insertErr.code === '42703' || /column|schema cache/i.test(insertErr.message || ''))) {
-          ({ error: insertErr } = await supabase.from('orders').insert([basePayload]));
+        let insertErr = null;
+        if (optionalOrderColsSupported) {
+          const res = await supabase.from('orders').insert([dbPayload]).select().single();
+          insertedRow = res.data || null;
+          insertErr = res.error;
+          if (isMissingOrderColumnError(insertErr)) {
+            optionalOrderColsSupported = false;
+            const retry = await supabase.from('orders').insert([basePayload]).select().single();
+            insertedRow = retry.data || null;
+            insertErr = retry.error;
+          }
+        } else {
+          const retry = await supabase.from('orders').insert([basePayload]).select().single();
+          insertedRow = retry.data || null;
+          insertErr = retry.error;
         }
         if (insertErr) throw insertErr;
       }
-      addToast(`Order assigned to ${quickOrder.printer}`, 'success');
-      fetchOrders();
+
+      if (insertedRow && isPersistedOrderId(insertedRow.id)) {
+        const finalRow = {
+          ...insertedRow,
+          payment_status: insertedRow.payment_status || 'unpaid',
+          paid_amount: Number(insertedRow.paid_amount || 0),
+          deposit_paid: Number(insertedRow.deposit_paid || 0),
+          deposit_required: insertedRow.deposit_required ?? depositSync.deposit,
+          remaining_balance: insertedRow.remaining_balance ?? finalPrice,
+          delivery_mode: insertedRow.delivery_mode || delivery,
+          printhours: insertedRow.printhours ?? h
+        };
+        setOrders(prev => [finalRow, ...prev.filter(o => o.id !== finalRow.id && o.tracking_code !== finalRow.tracking_code)]);
+        setSelectedOrder(finalRow);
+      } else {
+        await fetchOrders();
+      }
+
+      setIsQuickAddOpen(false);
+      setQuickOrder({
+        name: '',
+        phone: '',
+        orderName: '',
+        weightGrams: 30,
+        printHours: 1.5,
+        material: 'pla',
+        printer: 'CC Abdalla',
+        tier: 'standard',
+        customPrice: '',
+        deliveryMode: 'pickup',
+        notes: ''
+      });
+      addToast(`Order assigned to ${assignedPrinter}`, 'success');
     } catch (err) {
       console.error('Failed to log order:', err);
       addToast('Error saving order to database: ' + (err.message || err), 'error');
       fetchOrders();
+    } finally {
+      setCreatingQuickOrder(false);
     }
   };
 
@@ -1545,10 +1725,10 @@ export default function AdminDashboard({
             <nav style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               {[
                 { id: 'orders', label: 'Orders' },
+                { id: 'store', label: 'Store' },
                 { id: 'fleet', label: 'Devices' },
                 { id: 'partners', label: 'Finance' },
-                { id: 'settings', label: 'Settings' },
-                { id: 'gallery', label: 'Showcase' }
+                { id: 'settings', label: 'Settings' }
               ].map(tab => (
                 <button
                   key={tab.id}
@@ -1642,10 +1822,10 @@ export default function AdminDashboard({
           }}>
             {[
               { id: 'orders', label: 'Orders' },
+              { id: 'store', label: 'Store' },
               { id: 'fleet', label: 'Devices' },
               { id: 'partners', label: 'Finance' },
-              { id: 'settings', label: 'Settings' },
-              { id: 'gallery', label: 'Showcase' }
+              { id: 'settings', label: 'Settings' }
             ].map(tab => (
               <button
                 key={tab.id}
@@ -1705,17 +1885,17 @@ export default function AdminDashboard({
               <div>
                 <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em', margin: 0, color: theme.text }}>
                   {activeNav === 'orders' && 'Orders'}
+                  {activeNav === 'store' && 'Ready-Made Store'}
                   {activeNav === 'fleet' && 'Devices'}
                   {activeNav === 'partners' && 'Finance & Production Goals'}
                   {activeNav === 'settings' && 'Workshop Settings'}
-                  {activeNav === 'gallery' && 'Showcase Portfolio'}
                 </h1>
                 <span style={{ fontSize: 13, color: theme.textSecondary, marginTop: 2, display: 'inline-block' }}>
                   {activeNav === 'orders' && `${filteredOrders.length} orders configured`}
+                  {activeNav === 'store' && 'Manage ready-made items, fixed prices, photos, and color options'}
                   {activeNav === 'fleet' && '2 CoreXY Elegoo Centauri Carbon devices active'}
                   {activeNav === 'partners' && `Weekly target: ${weeklyAnalytics.goal}g · Track partner production and direct earnings`}
                   {activeNav === 'settings' && 'Dynamic pricing rates and CMS settings'}
-                  {activeNav === 'gallery' && `${galleryItems.length} published products`}
                 </span>
               </div>
 
@@ -2081,7 +2261,7 @@ export default function AdminDashboard({
                 overflowX: 'auto',
                 WebkitOverflowScrolling: 'touch'
               }}>
-                <table style={{ width: '100%', minWidth: 680, borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
+                <table style={{ width: '100%', minWidth: 620, borderCollapse: 'collapse', textAlign: 'left', fontSize: 12.5 }}>
                   <thead>
                     <tr style={{
                       borderBottom: `1px solid ${theme.border}`,
@@ -2091,12 +2271,12 @@ export default function AdminDashboard({
                       letterSpacing: '0.04em',
                       textTransform: 'uppercase'
                     }}>
-                      <th style={{ padding: '12px 18px' }}>Name / Details</th>
-                      <th style={{ padding: '12px 18px' }}>Specifications & Quality</th>
-                      <th style={{ padding: '12px 18px' }}>Device</th>
-                      <th style={{ padding: '12px 18px' }}>Price</th>
-                      <th style={{ padding: '12px 18px' }}>Status</th>
-                      <th style={{ padding: '12px 18px', textAlign: 'right' }}>Inspection</th>
+                      <th style={{ padding: '10px 12px' }}>Name / Details</th>
+                      <th style={{ padding: '10px 12px' }}>Specs</th>
+                      <th style={{ padding: '10px 12px' }}>Device</th>
+                      <th style={{ padding: '10px 12px' }}>Price</th>
+                      <th style={{ padding: '10px 12px' }}>Status</th>
+                      <th style={{ padding: '10px 12px', textAlign: 'right' }}>Open</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2134,21 +2314,21 @@ export default function AdminDashboard({
                             }}
                           >
                             {/* Name / Customer */}
-                            <td style={{ padding: '14px 18px' }}>
+                            <td style={{ padding: '12px 12px' }}>
                               <div style={{ fontWeight: 600, color: theme.text }}>{order.ordername || 'Custom 3D Print'}</div>
-                              <div style={{ fontSize: 12, color: theme.textSecondary, marginTop: 2 }}>
+                              <div style={{ fontSize: 11.5, color: theme.textSecondary, marginTop: 2 }}>
                                 {order.name || 'Client'} · {order.tracking_code || `#${String(order.id).slice(0, 6)}`}
                               </div>
                               {customerNote && (
                                 <div
                                   title={customerNote}
                                   style={{
-                                    marginTop: 6,
+                                    marginTop: 5,
                                     display: 'inline-flex',
                                     alignItems: 'center',
                                     gap: 5,
-                                    maxWidth: 280,
-                                    padding: '3px 8px',
+                                    maxWidth: 210,
+                                    padding: '2px 7px',
                                     borderRadius: 6,
                                     background: isAppleDark ? 'rgba(255, 159, 10, 0.1)' : 'rgba(255, 149, 0, 0.08)',
                                     border: `1px solid ${isAppleDark ? 'rgba(255, 159, 10, 0.25)' : 'rgba(255, 149, 0, 0.22)'}`,
@@ -2165,7 +2345,7 @@ export default function AdminDashboard({
                             </td>
 
                             {/* Specifications & Quality */}
-                            <td style={{ padding: '14px 18px' }}>
+                            <td style={{ padding: '12px 12px' }}>
                               <div style={{ color: theme.text, fontWeight: 500 }}>
                                 {order.material || 'PLA'} · {weight}g
                               </div>
@@ -2196,7 +2376,7 @@ export default function AdminDashboard({
                             </td>
 
                             {/* Device Assigned */}
-                            <td style={{ padding: '14px 18px' }}>
+                            <td style={{ padding: '12px 12px', whiteSpace: 'nowrap' }}>
                               <span style={{
                                 fontSize: 12,
                                 fontWeight: 500,
@@ -2207,7 +2387,7 @@ export default function AdminDashboard({
                             </td>
 
                             {/* Price & Payment */}
-                            <td style={{ padding: '14px 18px' }}>
+                            <td style={{ padding: '12px 12px', whiteSpace: 'nowrap' }}>
                               <div style={{ fontWeight: 600, color: theme.text }}>{price.toFixed(2)} EGP</div>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 4 }}>
                                 <span style={{
@@ -2234,7 +2414,7 @@ export default function AdminDashboard({
                             </td>
 
                             {/* Status */}
-                            <td style={{ padding: '14px 18px' }}>
+                            <td style={{ padding: '12px 12px', whiteSpace: 'nowrap' }}>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                                 <span style={{ width: 6, height: 6, borderRadius: '50%', background: statusColor }} />
                                 <span style={{ fontSize: 12, fontWeight: 500, textTransform: 'capitalize', color: theme.text }}>
@@ -2244,7 +2424,7 @@ export default function AdminDashboard({
                             </td>
 
                             {/* Right Chevron */}
-                            <td style={{ padding: '14px 18px', textAlign: 'right', color: theme.textMuted }}>
+                            <td style={{ padding: '12px 12px', textAlign: 'right', color: theme.textMuted }}>
                               <Icons.ChevronRight />
                             </td>
                           </tr>
@@ -2255,6 +2435,31 @@ export default function AdminDashboard({
                 </table>
               </div>
             )
+          )}
+
+          {activeNav === 'store' && (
+            <AdminStoreManager
+              storeConfig={storeConfig}
+              workshopColors={colorsList.join(', ')}
+              supabase={supabase}
+              theme={theme}
+              isAppleDark={isAppleDark}
+              addToast={addToast}
+              resolveAsset={getAssetPath}
+              onSaveStoreConfig={async (nextStoreCfg) => {
+                if (typeof onSaveStoreConfig === 'function') {
+                  return await onSaveStoreConfig(nextStoreCfg);
+                }
+                const res = await saveSiteConfigPatch(supabase, config, {}, { storeConfig: nextStoreCfg });
+                if (!res.ok) {
+                  addToast(res.error || 'Failed to save store changes', 'error');
+                  return false;
+                }
+                setConfig(res.config);
+                addToast('Store catalog saved live!', 'success');
+                return true;
+              }}
+            />
           )}
 
           {/* ───────────────────────────────────────────────────────── */}
@@ -2333,7 +2538,9 @@ export default function AdminDashboard({
                   data: fleetData.mazen,
                   profitColor: '#af52de'
                 }
-              ].map((device) => (
+              ].map((device) => {
+                const showMoney = canViewDeviceFinancials(device.key, signedInPartner);
+                return (
                 <div
                   key={device.key}
                   style={{
@@ -2403,14 +2610,38 @@ export default function AdminDashboard({
                         <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Extruded</div>
                         <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{device.data.grams} g</div>
                       </div>
-                      <div>
-                        <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Revenue</div>
-                        <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{device.data.revenue.toFixed(2)} EGP</div>
-                      </div>
-                      <div>
-                        <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>{device.data.partner} Profit</div>
-                        <div style={{ fontSize: 15, fontWeight: 700, color: device.profitColor, marginTop: 2 }}>{device.data.profit.toFixed(2)} EGP</div>
-                      </div>
+                      {showMoney ? (
+                        <>
+                          <div>
+                            <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Revenue</div>
+                            <div style={{ fontSize: 15, fontWeight: 600, color: theme.text, marginTop: 2 }}>{device.data.revenue.toFixed(2)} EGP</div>
+                          </div>
+                          <div>
+                            <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>{device.data.partner} Profit</div>
+                            <div style={{ fontSize: 15, fontWeight: 700, color: device.profitColor, marginTop: 2 }}>{device.data.profit.toFixed(2)} EGP</div>
+                          </div>
+                        </>
+                      ) : (
+                        <div style={{ gridColumn: isMobile ? '1 / -1' : undefined }}>
+                          <div style={{ fontSize: 11, color: theme.textSecondary, textTransform: 'uppercase' }}>Revenue & Profit</div>
+                          <div style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            marginTop: 4,
+                            padding: '3px 10px',
+                            borderRadius: 980,
+                            fontSize: 12,
+                            fontWeight: 600,
+                            background: theme.buttonSecondaryBg,
+                            border: `1px solid ${theme.border}`,
+                            color: theme.textSecondary
+                          }}>
+                            <Icons.Lock />
+                            Private
+                          </div>
+                        </div>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -2455,7 +2686,8 @@ export default function AdminDashboard({
                     isMobile={isMobile}
                   />
                 </div>
-              ))}
+                );
+              })}
 
               {/* Total Fleet Odometer */}
               <div style={{
@@ -2469,10 +2701,18 @@ export default function AdminDashboard({
                 alignItems: isMobile ? 'flex-start' : 'center',
                 gap: 8,
                 fontSize: 13,
-                color: theme.textSecondary
+                color: theme.textSecondary,
+                flexWrap: 'wrap'
               }}>
-                <div>Total combined fleet operating hours logged: <strong style={{ color: theme.text }}>{fleetData.totalFleetHours} hours</strong></div>
-                <div>Active CoreXY Printers: <strong style={{ color: theme.text }}>2 (CC Abdalla, CC Mazen)</strong></div>
+                <div>
+                  Total combined fleet operating hours logged: <strong style={{ color: theme.text }}>{fleetData.totalFleetHours} hours</strong>
+                  {' · '}
+                  Total extruded: <strong style={{ color: theme.text }}>{fleetData.abdalla.grams + fleetData.mazen.grams} g</strong>
+                </div>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                  <Icons.Lock />
+                  <span>Financials private per partner account</span>
+                </div>
               </div>
             </div>
           )}
@@ -2953,11 +3193,14 @@ export default function AdminDashboard({
                     <MathNumberInput
                       precision={2}
                       value={pricingSettings.micro_order_weight_threshold ?? 17}
-                      onValueChange={val => setPricingSettings({ ...pricingSettings, micro_order_weight_threshold: val ?? 17 })}
+                      onValueChange={val => {
+                        markPricingDirty();
+                        setPricingSettings({ ...pricingSettings, micro_order_weight_threshold: val ?? 17 });
+                      }}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
-                      Orders below this weight activate the 50 EGP flat price.
+                      Orders below this weight activate the flat price.
                     </div>
                   </div>
 
@@ -2968,11 +3211,14 @@ export default function AdminDashboard({
                     <MathNumberInput
                       precision={2}
                       value={pricingSettings.micro_order_flat_price ?? 50}
-                      onValueChange={val => setPricingSettings({ ...pricingSettings, micro_order_flat_price: val ?? 50 })}
+                      onValueChange={val => {
+                        markPricingDirty();
+                        setPricingSettings({ ...pricingSettings, micro_order_flat_price: val ?? 50 });
+                      }}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
-                      Fixed flat rate applied for prints under 17g.
+                      Fixed flat rate applied for prints under threshold.
                     </div>
                   </div>
 
@@ -2983,7 +3229,10 @@ export default function AdminDashboard({
                     <MathNumberInput
                       precision={2}
                       value={pricingSettings.pickup_minimum}
-                      onValueChange={val => setPricingSettings({ ...pricingSettings, pickup_minimum: val })}
+                      onValueChange={val => {
+                        markPricingDirty();
+                        setPricingSettings({ ...pricingSettings, pickup_minimum: val });
+                      }}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
@@ -2998,7 +3247,10 @@ export default function AdminDashboard({
                     <MathNumberInput
                       precision={2}
                       value={pricingSettings.shipping_minimum}
-                      onValueChange={val => setPricingSettings({ ...pricingSettings, shipping_minimum: val })}
+                      onValueChange={val => {
+                        markPricingDirty();
+                        setPricingSettings({ ...pricingSettings, shipping_minimum: val });
+                      }}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
@@ -3010,27 +3262,61 @@ export default function AdminDashboard({
 
                 {/* Materials Table */}
                 <div style={{ marginTop: 12 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
                     <div>
-                      <div style={{ fontSize: 13, fontWeight: 600, color: theme.text }}>Workshop Filaments & Rates</div>
-                      <div style={{ fontSize: 11, color: theme.textSecondary }}>Configure pricing, purchase costs, and live availability for customers.</div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <div style={{ fontSize: 13, fontWeight: 600, color: theme.text }}>Workshop Filaments & Rates</div>
+                        {isPricingDirty && (
+                          <span style={{
+                            padding: '2px 8px',
+                            borderRadius: 980,
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            background: 'rgba(255, 149, 0, 0.14)',
+                            color: theme.statusOrange,
+                            border: '1px solid rgba(255, 149, 0, 0.35)'
+                          }}>
+                            Unsaved changes
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11, color: theme.textSecondary }}>Changes save automatically on Enter/blur or via Save Filament Prices.</div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setIsAddFilamentOpen(!isAddFilamentOpen)}
-                      style={{
-                        padding: '5px 12px',
-                        borderRadius: 980,
-                        fontSize: 12,
-                        fontWeight: 600,
-                        background: theme.buttonSecondaryBg,
-                        color: theme.buttonSecondaryText,
-                        border: `1px solid ${theme.border}`,
-                        cursor: 'pointer'
-                      }}
-                    >
-                      {isAddFilamentOpen ? 'Cancel' : '+ Add Filament'}
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => setIsAddFilamentOpen(!isAddFilamentOpen)}
+                        style={{
+                          padding: '5px 12px',
+                          borderRadius: 980,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          background: theme.buttonSecondaryBg,
+                          color: theme.buttonSecondaryText,
+                          border: `1px solid ${theme.border}`,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {isAddFilamentOpen ? 'Cancel' : '+ Add Filament'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSettings}
+                        onClick={() => handleSaveFinancials(null)}
+                        style={{
+                          padding: '6px 14px',
+                          borderRadius: 980,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          background: theme.buttonPrimaryBg,
+                          color: theme.buttonPrimaryText,
+                          border: 'none',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {savingSettings ? 'Saving...' : 'Save Filament Prices'}
+                      </button>
+                    </div>
                   </div>
 
                   {isAddFilamentOpen && (
@@ -3121,7 +3407,10 @@ export default function AdminDashboard({
                               <input
                                 type="text"
                                 value={data.name || key}
-                                onChange={e => setMaterials({ ...materials, [key]: { ...data, name: e.target.value } })}
+                                onChange={e => {
+                                  markPricingDirty();
+                                  setMaterials({ ...materials, [key]: { ...data, name: e.target.value } });
+                                }}
                                 style={{ width: 140, padding: '4px 8px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                               />
                             </td>
@@ -3130,7 +3419,20 @@ export default function AdminDashboard({
                                 precision={3}
                                 showPreviewBadge={false}
                                 value={data.selling_rate}
-                                onValueChange={val => setMaterials({ ...materials, [key]: { ...data, selling_rate: val } })}
+                                onValueChange={val => {
+                                  markPricingDirty();
+                                  setMaterials({ ...materials, [key]: { ...data, selling_rate: val } });
+                                  if (key === 'pla' && Number(val) > 0) {
+                                    setCmsData(prev => ({ ...prev, price_per_gram: val }));
+                                  }
+                                }}
+                                onCommit={val => {
+                                  const prevSaved = Number(savedMaterialsRef.current?.[key]?.selling_rate);
+                                  if (Number(val) !== prevSaved) {
+                                    const updated = { ...materials, [key]: { ...data, selling_rate: val } };
+                                    handleSaveFinancials(null, updated);
+                                  }
+                                }}
                                 style={{ width: 90, padding: '4px 8px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                               />
                             </td>
@@ -3139,7 +3441,17 @@ export default function AdminDashboard({
                                 precision={3}
                                 showPreviewBadge={false}
                                 value={data.cost}
-                                onValueChange={val => setMaterials({ ...materials, [key]: { ...data, cost: val } })}
+                                onValueChange={val => {
+                                  markPricingDirty();
+                                  setMaterials({ ...materials, [key]: { ...data, cost: val } });
+                                }}
+                                onCommit={val => {
+                                  const prevSaved = Number(savedMaterialsRef.current?.[key]?.cost);
+                                  if (Number(val) !== prevSaved) {
+                                    const updated = { ...materials, [key]: { ...data, cost: val } };
+                                    handleSaveFinancials(null, updated);
+                                  }
+                                }}
                                 style={{ width: 90, padding: '4px 8px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                               />
                             </td>
@@ -3375,113 +3687,6 @@ export default function AdminDashboard({
           )}
 
           {/* ───────────────────────────────────────────────────────── */}
-          {/* VIEW: GALLERY PORTFOLIO */}
-          {/* ───────────────────────────────────────────────────────── */}
-          {activeNav === 'gallery' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-              <div style={{
-                background: theme.surface,
-                borderRadius: 12,
-                border: `1px solid ${theme.border}`,
-                padding: 24
-              }}>
-                <div style={{ fontSize: 16, fontWeight: 600, color: theme.text, marginBottom: 16 }}>Add Portfolio Product</div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>Product Title</label>
-                    <input
-                      value={newGalleryItem.title}
-                      onChange={e => setNewGalleryItem(p => ({ ...p, title: e.target.value }))}
-                      placeholder="e.g. Precision Drone Arm Enclosure"
-                      style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>Description</label>
-                    <textarea
-                      rows="2"
-                      value={newGalleryItem.description}
-                      onChange={e => setNewGalleryItem(p => ({ ...p, description: e.target.value }))}
-                      placeholder="Functional specs and material details..."
-                      style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
-                    />
-                  </div>
-
-                  <GalleryStudioUploader
-                    files={newGalleryFiles}
-                    onProcessedFilesChange={setNewGalleryFiles}
-                    onProcessingStateChange={setGalleryProcessing}
-                  />
-
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
-                    <button
-                      onClick={handleAddGalleryItem}
-                      disabled={galleryUploading || galleryProcessing}
-                      style={{
-                        padding: '8px 20px',
-                        borderRadius: 980,
-                        background: theme.buttonPrimaryBg,
-                        color: theme.buttonPrimaryText,
-                        fontSize: 13,
-                        fontWeight: 600,
-                        border: 'none',
-                        cursor: 'pointer'
-                      }}
-                    >
-                      {galleryProcessing ? 'Processing Images...' : galleryUploading ? 'Uploading...' : 'Publish Product'}
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Published Items Grid */}
-              <div style={{
-                background: theme.surface,
-                borderRadius: 12,
-                border: `1px solid ${theme.border}`,
-                padding: 24
-              }}>
-                <div style={{ fontSize: 14, fontWeight: 600, color: theme.text, marginBottom: 16 }}>
-                  Published Items ({galleryItems.length})
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 16 }}>
-                  {galleryItems.map(item => (
-                    <div key={item.id} style={{
-                      borderRadius: 10,
-                      border: `1px solid ${theme.border}`,
-                      overflow: 'hidden',
-                      background: theme.canvas
-                    }}>
-                      {item.image_urls && item.image_urls[0] && (
-                        <img src={item.image_urls[0]} alt={item.title} style={{ width: '100%', height: 140, objectFit: 'cover' }} />
-                      )}
-                      <div style={{ padding: 12 }}>
-                        <div style={{ fontWeight: 600, fontSize: 13, color: theme.text }}>{item.title}</div>
-                        <div style={{ fontSize: 11, color: theme.textSecondary, marginTop: 4 }}>{item.description}</div>
-                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
-                          <button
-                            onClick={() => handleDeleteGalleryItem(item)}
-                            style={{
-                              padding: '3px 10px',
-                              borderRadius: 980,
-                              background: 'transparent',
-                              color: theme.statusRed,
-                              border: `1px solid rgba(255,59,48,0.25)`,
-                              fontSize: 11,
-                              fontWeight: 500,
-                              cursor: 'pointer'
-                            }}
-                          >
-                            Remove
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          )}
         </div>
 
         {/* ───────────────────────────────────────────────────────────── */}
@@ -3613,7 +3818,7 @@ export default function AdminDashboard({
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
                       <span style={{ color: theme.textSecondary }}>Production Status</span>
                       <select
-                        value={selectedOrder.status}
+                        value={String(selectedOrder.status || 'queued').toLowerCase().trim()}
                         onChange={e => handleUpdateStatus(selectedOrder.id, e.target.value)}
                         style={{
                           padding: '4px 10px',
@@ -3675,37 +3880,72 @@ export default function AdminDashboard({
                       </span>
                     </div>
 
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, fontSize: 13 }}>
-                      <span style={{ color: theme.textSecondary }}>Total Order Amount</span>
-                      <MathNumberInput
-                        aria-label="Total Order Amount (EGP)"
-                        value={Number(selectedOrder.totalprice || 0)}
-                        precision={2}
-                        commitOnEnter={true}
-                        revertOnInvalid={true}
-                        suffix="EGP"
-                        onInvalid={(msg) => addToast(msg, 'error')}
-                        onCommit={(nextVal) => {
-                          const currentVal = Number(selectedOrder.totalprice || 0);
-                          if (Math.abs(nextVal - currentVal) > 0.001) {
-                            handleUpdateOrderPrice(selectedOrder, nextVal);
-                          }
-                        }}
-                        style={{
-                          width: 132,
-                          padding: '5px 38px 5px 10px',
-                          borderRadius: 6,
-                          background: theme.surface,
-                          border: `1px solid ${theme.border}`,
-                          color: theme.text,
-                          fontSize: 14,
-                          fontWeight: 700,
-                          textAlign: 'right',
-                          fontVariantNumeric: 'tabular-nums'
-                        }}
-                        suffixStyle={{ color: theme.textSecondary, fontSize: 11 }}
-                      />
-                    </div>
+                    {(() => {
+                      const orderTotalAmount = Number(selectedOrder.totalprice ?? selectedOrder.total_price ?? 0);
+                      const isEditingOrderTotal = editingOrderTotalId === selectedOrder.id;
+                      return (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, fontSize: 13 }}>
+                          <span style={{ color: theme.textSecondary }}>Total Order Amount</span>
+                          {isEditingOrderTotal ? (
+                            <MathNumberInput
+                              key={selectedOrder.id}
+                              aria-label="Total Order Amount (EGP)"
+                              value={orderTotalAmount}
+                              precision={2}
+                              commitOnEnter={true}
+                              revertOnInvalid={true}
+                              autoFocus={true}
+                              suffix="EGP"
+                              onInvalid={(msg) => addToast(msg, 'error')}
+                              onCancel={() => setEditingOrderTotalId(null)}
+                              onCommit={(nextVal) => {
+                                setEditingOrderTotalId(null);
+                                if (Math.abs(nextVal - orderTotalAmount) > 0.001) {
+                                  handleUpdateOrderPrice(selectedOrder, nextVal);
+                                }
+                              }}
+                              style={{
+                                width: 132,
+                                padding: '5px 38px 5px 10px',
+                                borderRadius: 6,
+                                background: theme.surface,
+                                border: `1px solid ${theme.border}`,
+                                color: theme.text,
+                                fontSize: 14,
+                                fontWeight: 700,
+                                textAlign: 'right',
+                                fontVariantNumeric: 'tabular-nums'
+                              }}
+                              suffixStyle={{ color: theme.textSecondary, fontSize: 11 }}
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setEditingOrderTotalId(selectedOrder.id)}
+                              title="Click to edit total order amount (supports math expressions)"
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                background: 'none',
+                                border: 'none',
+                                padding: '2px 4px',
+                                margin: '-2px -4px',
+                                borderRadius: 6,
+                                cursor: 'pointer',
+                                color: theme.text,
+                                fontSize: 15,
+                                fontWeight: 700,
+                                fontVariantNumeric: 'tabular-nums'
+                              }}
+                            >
+                              <span>{orderTotalAmount.toFixed(2)} EGP</span>
+                              <span style={{ fontSize: 11, fontWeight: 500, color: theme.accent }}>Edit</span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
                       <span style={{ color: theme.textSecondary }}>Deposit Status</span>
@@ -4667,6 +4907,7 @@ export default function AdminDashboard({
 
               <button
                 type="submit"
+                disabled={creatingQuickOrder}
                 style={{
                   padding: '7px 18px',
                   borderRadius: 980,
@@ -4675,10 +4916,11 @@ export default function AdminDashboard({
                   border: 'none',
                   background: theme.buttonPrimaryBg,
                   color: theme.buttonPrimaryText,
-                  cursor: 'pointer'
+                  cursor: creatingQuickOrder ? 'wait' : 'pointer',
+                  opacity: creatingQuickOrder ? 0.7 : 1
                 }}
               >
-                Create Order
+                {creatingQuickOrder ? 'Creating...' : 'Create Order'}
               </button>
             </div>
           </form>

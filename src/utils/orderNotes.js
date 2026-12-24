@@ -2,7 +2,7 @@
 // Extracts and updates customer-authored notes stored alongside internal [TAG:...] metadata in orders.notes.
 
 export const SYSTEM_NOTE_TAG_REGEX =
-  /\[(?:PARTS|QTY|PROFILE|TIER|QUALITY|LAYER|INFILL|SUPPORTS|MODEL_G|SUPPORT_G|TOTAL_G|DIM|DELIVERY|DEPOSIT|BALANCE|HOURS|REF|PRINTER|PAYMENT|Assigned Hardware|Mode|Deposit|Balance|Time)\s*:[^\]]*\]/gi;
+  /\[(?:PARTS|QTY|PROFILE|TIER|QUALITY|LAYER|INFILL|SUPPORTS|MODEL_G|SUPPORT_G|TOTAL_G|DIM|DELIVERY|DEPOSIT|BALANCE|HOURS|REF|PRINTER|PAYMENT|STORE|UNIT_EGP|Assigned Hardware|Mode|Deposit|Balance|Time)\s*:[^\]]*\]/gi;
 
 /**
  * Return only the customer-written note text from an order object or raw notes string,

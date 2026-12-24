@@ -1,5 +1,5 @@
 import React from "react";
-import { normalizeMaterialKey } from "../utils/pricingEngine";
+import { resolveMaterialRateEntry } from "../utils/pricingEngine";
 
 export default function ReviewInvoiceCard({
   clientMetrics,
@@ -51,15 +51,12 @@ export default function ReviewInvoiceCard({
     : 0;
 
   // Dynamic Rate Resolution (100% reactive to admin config & material selection)
-  const normKey = normalizeMaterialKey(materialKey || materialName || "pla");
   const configuredRate = parseFloat(config?.price_per_gram) || 3.5;
-  const mData =
-    (materialRates && (materialRates[normKey] || materialRates[materialKey?.toLowerCase()])) ||
-    { selling_rate: configuredRate };
-  let activeRate = Number(mData.selling_rate) || configuredRate;
-  if ((normKey === "pla" || normKey === "pla_plus") && (activeRate < configuredRate || activeRate <= 2.0)) {
-    activeRate = configuredRate;
-  }
+  const activeRate = resolveMaterialRateEntry(
+    materialRates,
+    materialName || materialKey || "pla",
+    configuredRate
+  ).selling_rate;
   const cleanMatLabel = (materialName || "PLA").replace(/\[.*?\]/g, "").trim();
 
   // Micro-Order Threshold: < 17g bills at flat 50.00 EGP; 17g+ bills at Math.ceil(totalWeightGrams * activePricePerGram)

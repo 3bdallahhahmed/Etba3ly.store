@@ -17,6 +17,8 @@ export default function MathNumberInput({
   allowNegative = false,
   revertOnInvalid = false,
   commitOnEnter = false,
+  autoFocus = false,
+  onCancel,
   showPreviewBadge = true,
   suffix = null,
   suffixStyle = null,
@@ -133,6 +135,7 @@ export default function MathNumberInput({
       setInvalidDraft(null);
       setIsFocused(false);
       e.currentTarget.blur();
+      onCancel?.();
     }
   };
 
@@ -164,6 +167,7 @@ export default function MathNumberInput({
         autoCapitalize="none"
         spellCheck={false}
         disabled={disabled}
+        autoFocus={autoFocus}
         value={displayedValue}
         placeholder={placeholder}
         title={title || 'Supports math equations like 600 / 2 or 45 * 2.75 (press Enter or click away)'}

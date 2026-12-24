@@ -726,7 +726,7 @@ export default function OrderFlow({
                   >
                     {availableMaterials.map((mat) => (
                       <option key={mat.key} value={mat.name} disabled={!mat.inStock}>
-                        {mat.name}{mat.inStock ? ` (${mat.rate.toFixed(1)} EGP/g)` : " (Restocking soon)"}
+                        {mat.name}{mat.inStock ? ` (${Number(mat.rate.toFixed(2))} EGP/g)` : " (Restocking soon)"}
                       </option>
                     ))}
                   </select>
