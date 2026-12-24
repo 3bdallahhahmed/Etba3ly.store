@@ -22,7 +22,6 @@ import * as THREE from "three";
 import STLViewer from "./slicer/STLViewer.jsx";
 import { estimatePrintMetrics } from "./slicer/slicerEngine.js";
 import { parseAndOrientModelFile, renderStlThumbnail } from "./slicer/stlThumbnail.js";
-import GalleryStudioUploader from "./utils/GalleryStudioUploader.jsx";
 import { processPartImageFile } from "./utils/partImageProcessor.js";
 import { upscaleImageFile } from "./utils/imageUpscaler.js";
 import { getCleanCustomerNotes } from "./utils/orderNotes.js";
@@ -736,13 +735,37 @@ const CubeIcon = () => (
 // ===========================================================
 function StatusStepper({ status }) {
   const normalized = (status || "").toLowerCase().trim();
+  if (normalized === "cancelled") {
+    return (
+      <div
+        className="stepper-cancelled"
+        style={{
+          marginTop: 14,
+          padding: "12px 16px",
+          borderRadius: 12,
+          background: "rgba(255, 59, 48, 0.12)",
+          border: "1px solid rgba(255, 59, 48, 0.3)",
+          color: "#FF3B30",
+          fontSize: 13,
+          fontWeight: 600,
+          display: "flex",
+          alignItems: "center",
+          gap: 10
+        }}
+      >
+        <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#FF3B30", flexShrink: 0 }} />
+        <span>This order has been cancelled. Contact us on WhatsApp if you think this is a mistake.</span>
+      </div>
+    );
+  }
   const stepKeys = ["queued", "printing", "done"];
-  const currentIdx = stepKeys.indexOf(normalized);
+  const effectiveStatus = normalized === "approved" ? "queued" : normalized;
+  const currentIdx = stepKeys.indexOf(effectiveStatus);
   const effectiveIdx = currentIdx === -1 ? 0 : currentIdx;
   const isDone = normalized === "done";
 
   const steps = [
-    { key: "queued", label: "Queued", activeColor: "var(--status-queued)" },
+    { key: "queued", label: normalized === "approved" ? "Approved" : "Queued", activeColor: normalized === "approved" ? "#06b6d4" : "var(--status-queued)" },
     { key: "printing", label: "Printing", activeColor: "var(--status-printing)" },
     { key: "done", label: "Ready", activeColor: "var(--status-done)" }
   ];
@@ -967,6 +990,7 @@ export default function App() {
   const [orders, setOrders] = useState([]);
   const [queuedOrdersCount, setQueuedOrdersCount] = useState(0);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [adminEmail, setAdminEmail] = useState("");
   const [materialRates, setMaterialRates] = useState(() => {
     try {
       const cached = localStorage.getItem('etba3ly_material_rates');
@@ -1008,7 +1032,9 @@ export default function App() {
   const navigateTo = useCallback((target) => {
     let clean = (target || "").replace(/^#\/?/, "").replace(/^\/+/, "");
     if (!clean || clean === "home") clean = "home";
-    if (clean === "gallery") clean = "full-gallery";
+    if (clean === "gallery" || clean === "full-gallery") {
+      clean = storeConfig?.settings?.enabled !== false ? "store" : "home";
+    }
 
     const isGhOld = typeof window !== "undefined" && window.location.pathname.toLowerCase().startsWith("/3d-ejust");
     const isGhNew = typeof window !== "undefined" && window.location.pathname.toLowerCase().startsWith("/etba3ly.store");
@@ -1372,24 +1398,31 @@ export default function App() {
   useEffect(() => {
     const brand = (config.brand_name && config.brand_name !== "JUST print" && config.brand_name !== "PrintQueue") ? config.brand_name : "Etba3ly";
     const routeTitles = {
-      home: `${brand} Store -- 3D Printing Service Egypt & On-Demand 3D Store`,
-      order: `Order 3D Print | ${brand} Store -- Instant Slicing & Quote`,
+      home: `${brand} Store -- 3D Printing in Alexandria & Egypt | On-Demand 3D Store`,
+      store: `Ready-Made 3D Print Store | ${brand} Store -- Alexandria & Egypt`,
+      order: `Order 3D Print | ${brand} Store -- Instant STL & 3MF Quote in Egypt`,
       track: `Track Order | ${brand} Store -- Live 3D Print Queue`,
       "full-gallery": `3D Print Gallery | ${brand} Store -- Custom Parts & Prototypes`,
-      why: `Why Print With Us | ${brand} Store -- Rapid 3D Prototyping`,
-      about: `About Us | ${brand} Store -- Student Engineering 3D Printing`,
+      why: `Why Print With Us | ${brand} Store -- Rapid 3D Prototyping in Egypt`,
+      about: `About Us | ${brand} Store -- 3D Printing in Alexandria (E-JUST)`,
       contact: `Contact Us | ${brand} Store -- WhatsApp & Email Support`,
       boss: `${brand} Admin Dashboard`
     };
-    const newTitle = routeTitles[currentRoute] || `${brand} Store -- 3D Printing Service Egypt`;
+    const newTitle = routeTitles[currentRoute] || `${brand} Store -- 3D Printing in Alexandria & Egypt`;
     document.title = newTitle;
   }, [config.brand_name, currentRoute]);
 
 
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => setIsAdmin(!!session));
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_, session) => setIsAdmin(!!session));
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      setIsAdmin(!!session);
+      setAdminEmail(session?.user?.email || "");
+    });
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_, session) => {
+      setIsAdmin(!!session);
+      setAdminEmail(session?.user?.email || "");
+    });
     function handleLocationChange() {
       const nextRoute = parseCurrentRoute();
       if (nextRoute !== "order") {
@@ -3157,6 +3190,7 @@ export default function App() {
         supabase={supabase}
         PRINTERS={PRINTERS}
         darkMode={darkMode}
+        adminEmail={adminEmail}
         fetchOrders={fetchOrders}
         fetchConfig={fetchConfig}
         handleAdminLogout={handleAdminLogout}
@@ -3257,7 +3291,6 @@ export default function App() {
           {storeEnabled && (
             <a href="/store" onClick={(e) => { e.preventDefault(); navigateTo("store"); }}>Store</a>
           )}
-          <a href="/gallery" onClick={(e) => { e.preventDefault(); navigateTo("full-gallery"); }}>Gallery</a>
           <a href="/order" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>{storeEnabled ? "Custom Print" : "Order"}</a>
           <a href="/track" onClick={(e) => { e.preventDefault(); navigateTo("track"); }}>Track</a>
           <a href="/contact" onClick={(e) => { e.preventDefault(); navigateTo("contact"); }}>Contact</a>
@@ -3271,7 +3304,21 @@ export default function App() {
       )}
 
       <main>
-        {hash === "#full-gallery" && <FullGalleryView items={galleryItems} onGoHome={() => navigateTo("home")} onItemClick={(item) => { setActiveGalleryItem(item); setActiveMediaIndex(0); }} />}
+        {hash === "#full-gallery" && (
+          <StoreView
+            onGoHome={() => navigateTo("home")}
+            onCustomOrder={() => navigateTo("order")}
+            onTrackOrder={(code) => {
+              if (code) setTrackSearch(code);
+              navigateTo("track");
+            }}
+            onSubmitStoreOrder={handleStoreOrderSubmit}
+            copyToClipboard={copyToClipboard}
+            whatsappNumber={config.whatsapp_number}
+            resolveAsset={getAssetPath}
+            storeConfig={storeConfig}
+          />
+        )}
 
         {hash === "#store" && (
           <StoreView
@@ -3399,7 +3446,9 @@ export default function App() {
                 const normStatus = (r.status || "").toLowerCase().trim();
                 const isPrinting = normStatus === "printing";
                 const isDone = normStatus === "done";
-                const isQueued = !isPrinting && !isDone;
+                const isCancelled = normStatus === "cancelled";
+                const isApproved = normStatus === "approved";
+                const isQueued = !isPrinting && !isDone && !isCancelled && !isApproved;
                 const assignedPrinter = getPrinterFromNotes(r.notes);
 
                 return (
@@ -3418,6 +3467,12 @@ export default function App() {
                             In Queue
                           </span>
                         )}
+                        {isApproved && (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "5px 14px", borderRadius: "var(--radius-full)", background: "rgba(6, 182, 212, 0.15)", border: "1px solid rgba(6, 182, 212, 0.35)", color: "#06b6d4", fontSize: 12, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.05em" }}>
+                            <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#06b6d4", display: "inline-block" }} />
+                            Approved & Queued
+                          </span>
+                        )}
                         {isPrinting && (
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "5px 14px", borderRadius: "var(--radius-full)", background: "rgba(0, 122, 255, 0.15)", border: "1px solid rgba(0, 122, 255, 0.3)", color: "var(--status-printing)", fontSize: 12, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.05em" }}>
                             <span style={{ width: 8, height: 8, borderRadius: "50%", background: "var(--status-printing)", display: "inline-block" }} />
@@ -3428,6 +3483,12 @@ export default function App() {
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "5px 14px", borderRadius: "var(--radius-full)", background: "rgba(52, 199, 89, 0.15)", border: "1px solid rgba(52, 199, 89, 0.3)", color: "var(--status-done)", fontSize: 12, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.05em" }}>
                             <span style={{ width: 8, height: 8, borderRadius: "50%", background: "var(--status-done)", display: "inline-block" }} />
                             Completed & Ready
+                          </span>
+                        )}
+                        {isCancelled && (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "5px 14px", borderRadius: "var(--radius-full)", background: "rgba(255, 59, 48, 0.15)", border: "1px solid rgba(255, 59, 48, 0.35)", color: "#FF3B30", fontSize: 12, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.05em" }}>
+                            <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#FF3B30", display: "inline-block" }} />
+                            Cancelled
                           </span>
                         )}
                       </div>
@@ -3509,13 +3570,14 @@ export default function App() {
               pricePerGram={config.price_per_gram}
               storeSettings={storeConfig?.settings}
             />
-            <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+            <div className="hero-util-row">
               {config.whatsapp_number && (
-                <a href={buildWhatsAppUrl(config.whatsapp_number)} target="_blank" rel="noopener noreferrer" className="btn btn-glass" style={{ gap: 8 }}>
-                  <WhatsAppIcon /> Order via WhatsApp
+                <a href={buildWhatsAppUrl(config.whatsapp_number)} target="_blank" rel="noopener noreferrer" className="hero-util-pill hero-util-wa">
+                  <WhatsAppIcon />
+                  <span>Order via <span className="hero-wa-word">WhatsApp</span></span>
                 </a>
               )}
-              <a href="/track" className="btn btn-glass" onClick={(e) => { e.preventDefault(); navigateTo("track"); }}>Track Order</a>
+              <a href="/track" className="hero-util-pill" onClick={(e) => { e.preventDefault(); navigateTo("track"); }}>Track Order</a>
             </div>
           </section>
 
@@ -3535,35 +3597,6 @@ export default function App() {
                   <p style={{ fontSize: 13, margin: 0 }}>{f.desc}</p>
                 </div>
               ))}
-            </div>
-          </section>
-
-          {/* -- GALLERY -- */}
-          <section id="gallery" className="gallery-section reveal">
-            <div style={{ textAlign: "center", marginBottom: 56 }}>
-              <h2>Our Work</h2>
-              <p style={{ maxWidth: 500, margin: "0 auto" }}>Some of the parts we've printed. Your project could be next.</p>
-            </div>
-            <div className="gallery-grid">
-              {(galleryItems.length > 0 ? galleryItems.slice(0, 6) : [
-                { id: 'p1', title: "Custom Gears", description: "PLA -- Mechanical parts" },
-                { id: 'p2', title: "Phone Stand", description: "PETG -- Functional design" },
-                { id: 'p3', title: "Miniature Model", description: "PLA -- High detail" },
-                { id: 'p4', title: "Drone Mount", description: "Carbon Fiber -- Lightweight" },
-                { id: 'p5', title: "Enclosure", description: "ABS -- Heat resistant" },
-                { id: 'p6', title: "Art Piece", description: "TPU -- Flexible material" }
-              ]).map((item, i) => (
-                <div key={item.id || i} className="gallery-card" style={{ cursor: item.media_urls ? 'pointer' : 'default' }} onClick={() => { if (item.media_urls) { setActiveGalleryItem(item); setActiveMediaIndex(0); } }}>
-                  <div className="gallery-card-img">{item.cover_url ? <img src={item.cover_url} alt={item.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : <CubeIcon />}</div>
-                  <div className="gallery-card-body">
-                    <h4>{item.title}</h4>
-                    <p>{item.description}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
-            <div style={{ textAlign: "center", marginTop: 48 }}>
-              <a href="/gallery" className="btn btn-glass" onClick={(e) => { e.preventDefault(); navigateTo("full-gallery"); }}>View Full Gallery</a>
             </div>
           </section>
 
@@ -3679,7 +3712,6 @@ export default function App() {
             )}
             <a href="/order" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>Custom Order</a>
             <a href="/track" onClick={(e) => { e.preventDefault(); navigateTo("track"); }}>Track Order</a>
-            <a href="/gallery" onClick={(e) => { e.preventDefault(); navigateTo("full-gallery"); }}>Gallery</a>
             <a href="/about" onClick={(e) => { e.preventDefault(); navigateTo("about"); }}>About</a>
             <a href="#" onClick={(e) => { e.preventDefault(); setPrivacyModalOpen(true); }}>Privacy Policy</a>
           </div>

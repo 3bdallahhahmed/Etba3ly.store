@@ -23,41 +23,25 @@ const Arrow = () => (
 /**
  * Compact landing choices between Ready-Made Shop and Custom 3D Print.
  */
-export default function EntryChoices({ onStore, onCustom, pricePerGram, storeSettings = {} }) {
+export default function EntryChoices({ onStore, onCustom, storeSettings = {} }) {
   const storeEnabled = storeSettings?.enabled !== false;
   const storeTitle = storeSettings?.entry_store_title || 'Ready-Made Shop';
-  const storeDesc = storeSettings?.entry_store_desc || 'Keychains, desk gear, and gifts at fixed EGP prices.';
   const customTitle = storeSettings?.entry_custom_title || 'Custom 3D Print';
-  const customDesc = storeSettings?.entry_custom_desc || 'Upload an STL or 3MF file for an instant per-gram quote.';
-
-  if (!storeEnabled) {
-    return (
-      <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', marginBottom: 14 }}>
-        <a href="/order" className="btn btn-accent" onClick={(e) => { e.preventDefault(); onCustom(); }}>
-          Start a Custom Order
-        </a>
-      </div>
-    );
-  }
 
   return (
     <div className="entry-choices">
-      <a href="/store" className="entry-choice" onClick={(e) => { e.preventDefault(); onStore(); }}>
-        <div className="entry-choice-top">
-          <span className="entry-choice-icon"><StoreIcon /></span>
-          <span className="entry-choice-title">{storeTitle}</span>
-        </div>
-        <span className="entry-choice-desc">{storeDesc}</span>
-        <span className="entry-choice-cta">Browse items <Arrow /></span>
+      <a href="/order" className="entry-pill entry-pill-primary" onClick={(e) => { e.preventDefault(); onCustom(); }}>
+        <span className="entry-pill-icon"><CustomIcon /></span>
+        <span className="entry-pill-label">{customTitle}</span>
+        <span className="entry-pill-arrow"><Arrow /></span>
       </a>
-      <a href="/order" className="entry-choice entry-choice-accent" onClick={(e) => { e.preventDefault(); onCustom(); }}>
-        <div className="entry-choice-top">
-          <span className="entry-choice-icon"><CustomIcon /></span>
-          <span className="entry-choice-title">{customTitle}</span>
-        </div>
-        <span className="entry-choice-desc">{customDesc} ({pricePerGram || 3.5} EGP/g)</span>
-        <span className="entry-choice-cta">Upload model <Arrow /></span>
-      </a>
+      {storeEnabled && (
+        <a href="/store" className="entry-pill entry-pill-secondary" onClick={(e) => { e.preventDefault(); onStore(); }}>
+          <span className="entry-pill-icon"><StoreIcon /></span>
+          <span className="entry-pill-label">{storeTitle}</span>
+          <span className="entry-pill-arrow"><Arrow /></span>
+        </a>
+      )}
     </div>
   );
 }

@@ -188,6 +188,7 @@ function Slide({ slide, product, color, large }) {
             aria-hidden="true"
             draggable="false"
             loading={large ? 'eager' : 'lazy'}
+            decoding="async"
             onError={() => setBroken(true)}
           />
         ))}
@@ -202,6 +203,7 @@ function Slide({ slide, product, color, large }) {
           src={slide.src}
           alt={`${product.name}, ${slide.label}`}
           loading={large ? 'eager' : 'lazy'}
+          decoding="async"
           draggable="false"
           onError={() => setBroken(true)}
         />
@@ -218,6 +220,7 @@ function Slide({ slide, product, color, large }) {
           src={slide.src}
           alt={`${product.name} in ${color.name}, ${slide.label}`}
           loading="lazy"
+          decoding="async"
           draggable="false"
           onError={() => setBroken(true)}
         />
@@ -280,38 +283,60 @@ function Carousel({ slides, product, color }) {
   };
 
   return (
-    <div className="store-carousel" aria-roledescription="carousel" aria-label={`${product.name} photos`}>
-      <div className="store-carousel-track" ref={trackRef} onScroll={onScroll} tabIndex={0} onKeyDown={onKeyDown}>
-        {slides.map((s, i) => {
-          const slideKey = s.kind === 'layers' ? s.srcs.join('|') : (s.src || `art-${i}`);
-          return (
-            <div className="store-carousel-slide" key={i} aria-roledescription="slide" aria-label={`${i + 1} of ${slides.length}`}>
-              <Slide key={slideKey} slide={s} product={product} color={color} large />
-            </div>
-          );
-        })}
+    <div className="store-gallery-wrap">
+      <div className="store-carousel" aria-roledescription="carousel" aria-label={`${product.name} photos`}>
+        <div className="store-carousel-track" ref={trackRef} onScroll={onScroll} tabIndex={0} onKeyDown={onKeyDown}>
+          {slides.map((s, i) => {
+            const slideKey = s.kind === 'layers' ? s.srcs.join('|') : (s.src || `art-${i}`);
+            return (
+              <div className="store-carousel-slide" key={i} aria-roledescription="slide" aria-label={`${i + 1} of ${slides.length}`}>
+                <Slide key={slideKey} slide={s} product={product} color={color} large />
+              </div>
+            );
+          })}
+        </div>
+        {slides.length > 1 && (
+          <>
+            <button type="button" className="store-carousel-arrow left" onClick={() => goTo(index - 1)} disabled={index === 0} aria-label="Previous photo">
+              <Chevron dir="left" />
+            </button>
+            <button type="button" className="store-carousel-arrow right" onClick={() => goTo(index + 1)} disabled={index === slides.length - 1} aria-label="Next photo">
+              <Chevron dir="right" />
+            </button>
+          </>
+        )}
       </div>
+
       {slides.length > 1 && (
-        <>
-          <button type="button" className="store-carousel-arrow left" onClick={() => goTo(index - 1)} disabled={index === 0} aria-label="Previous photo">
-            <Chevron dir="left" />
-          </button>
-          <button type="button" className="store-carousel-arrow right" onClick={() => goTo(index + 1)} disabled={index === slides.length - 1} aria-label="Next photo">
-            <Chevron dir="right" />
-          </button>
-          <div className="store-carousel-dots">
-            {slides.map((s, i) => (
+        <div className="store-thumbs" role="tablist" aria-label="Product views">
+          {slides.map((s, i) => {
+            const thumbKey = s.kind === 'layers' ? s.srcs.join('|') : (s.src || `art-${i}`);
+            return (
               <button
-                type="button"
                 key={i}
-                className={i === index ? 'active' : ''}
-                onClick={() => goTo(i)}
+                type="button"
+                role="tab"
+                aria-selected={i === index}
                 aria-label={`Show ${s.label}`}
-                aria-current={i === index}
-              />
-            ))}
-          </div>
-        </>
+                title={s.label}
+                className={`store-thumb ${i === index ? 'active' : ''}`}
+                onClick={() => goTo(i)}
+              >
+                {s.kind === 'layers' ? (
+                  <span className="store-thumb-layers">
+                    {s.srcs.map((src, li) => (
+                      <img key={src + li} src={src} alt="" aria-hidden="true" loading="lazy" decoding="async" />
+                    ))}
+                  </span>
+                ) : s.kind === 'img' ? (
+                  <img key={thumbKey} src={s.src} alt="" aria-hidden="true" loading="lazy" decoding="async" />
+                ) : (
+                  <ProductArt art={product.art} size={32} color={color.hex} color2={color.hex2} />
+                )}
+              </button>
+            );
+          })}
+        </div>
       )}
     </div>
   );
