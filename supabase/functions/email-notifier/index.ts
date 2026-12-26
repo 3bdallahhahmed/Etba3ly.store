@@ -35,6 +35,7 @@ interface ParsedOrderMeta {
   parts: Array<{ name: string; quantity: number; weightText: string }>;
   totalPieces: number;
   qualityLabel: string;
+  isShipping: boolean;
   fulfillmentLabel: string;
   printerName: string;
   printHoursText: string;
@@ -59,8 +60,10 @@ function parseOrderMetadata(record: Record<string, unknown>, weightNum: number, 
   else if (tier === 'custom') qualityLabel = `Custom (${layer || '0.20mm'}, ${infill || '20%'})`;
   else if (layer || infill) qualityLabel = `Standard (${layer || '0.20mm'})`;
 
-  const deliveryRaw = String(record.delivery_mode || extractTag(/\[DELIVERY:([^\]]+)\]/i) || 'pickup').toLowerCase();
-  const fulfillmentLabel = deliveryRaw.includes('deliver') || deliveryRaw.includes('ship') ? 'Campus Delivery' : 'Campus Pickup';
+  const deliveryTag = extractTag(/\[DELIVERY:([^\]]+)\]/i) || extractTag(/\[Mode:\s*([^\]|]+)/i);
+  const deliveryRaw = String(deliveryTag || record.delivery_mode || 'pickup').toLowerCase().trim();
+  const isShipping = deliveryRaw.includes('ship') || deliveryRaw.includes('deliver');
+  const fulfillmentLabel = isShipping ? 'Nationwide Shipping' : 'Pickup';
 
   const printerName = extractTag(/\[PRINTER:([^\]]+)\]/i);
   const hoursRaw = parseFloat(extractTag(/\[HOURS:([^\]]+)\]/i));
@@ -120,6 +123,7 @@ function parseOrderMetadata(record: Record<string, unknown>, weightNum: number, 
     parts,
     totalPieces,
     qualityLabel,
+    isShipping,
     fulfillmentLabel,
     printerName,
     printHoursText,
@@ -150,7 +154,8 @@ function getStateTheme(
   type: string,
   rawStatus: string,
   trackCode: string,
-  printerName: string
+  printerName: string,
+  isShipping: boolean
 ): StateTheme {
   const s = (rawStatus || 'queued').toLowerCase().trim();
 
@@ -221,11 +226,17 @@ function getStateTheme(
       bannerBg: '#0E261A',
       bannerBorder: '#34C759',
       pillTextColor: '#051A0E',
-      subject: `Order Completed & Ready for Pickup: #${trackCode} | Etba3ly`,
-      subtitle: 'INSPECTED & PACKAGED - READY FOR COLLECTION',
-      title: 'Print Completed & Ready',
-      description: 'Your 3D print has completed manufacturing, supports have been removed, and the part passed post-print quality control. Your order is ready for pickup at the E-JUST Dormitory Hub — please bring your tracking code.',
-      ctaLabel: 'View Pickup Details',
+      subject: isShipping
+        ? `Order Completed & Ready to Ship: #${trackCode} | Etba3ly`
+        : `Order Completed & Ready for Pickup: #${trackCode} | Etba3ly`,
+      subtitle: isShipping
+        ? 'INSPECTED & PACKAGED - PREPARING FOR DISPATCH'
+        : 'INSPECTED & PACKAGED - READY FOR COLLECTION',
+      title: isShipping ? 'Print Completed & Ready to Ship' : 'Print Completed & Ready',
+      description: isShipping
+        ? 'Your 3D print has completed manufacturing, supports have been removed, and the part passed post-print quality control. Your order is being packaged for nationwide shipping and we will share courier details once dispatched.'
+        : 'Your 3D print has completed manufacturing, supports have been removed, and the part passed post-print quality control. Your order is ready for pickup — please bring your tracking code.',
+      ctaLabel: isShipping ? 'View Shipping Details' : 'View Pickup Details',
       stepIndex: 3,
       isCancelled: false
     };
@@ -548,7 +559,7 @@ Deno.serve(async (req) => {
       : new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 
     const meta = parseOrderMetadata(record, weightNum, totalNum);
-    const state = getStateTheme(type, currentStatus, trackCode, meta.printerName);
+    const state = getStateTheme(type, currentStatus, trackCode, meta.printerName, meta.isShipping);
     const subject = state.subject;
     const colorHex = getColorHex(record.color);
 
@@ -706,7 +717,7 @@ Deno.serve(async (req) => {
                       ETBA3LY<span style="color: #FF8000;">.STORE</span>
                     </div>
                     <div style="font-size: 11px; font-weight: 600; color: #AEAEB2; margin-top: 2px;">
-                      Centurai Print OS &middot; E-JUST Campus Hub
+                      Centurai Print OS &middot; Precision 3D Printing
                     </div>
                   </td>
                   <td align="right" style="vertical-align: middle;">
@@ -926,14 +937,14 @@ Deno.serve(async (req) => {
                           50% Deposit: <strong style="color: #34C759;">${meta.depositAmount} EGP</strong>
                         </td>
                         <td align="right" style="padding: 9px 12px; font-size: 12.5px; color: #AEAEB2;">
-                          Upon Pickup: <strong style="color: #F0F0F5;">${meta.remainingAmount} EGP</strong>
+                          ${meta.isShipping ? 'Upon Delivery:' : 'Upon Pickup:'} <strong style="color: #F0F0F5;">${meta.remainingAmount} EGP</strong>
                         </td>
                       </tr>
                     </table>
                     ` : ''}
 
                     <div style="font-size: 11.5px; color: #7E828E; margin-top: 10px; line-height: 1.5;">
-                      Calibrated for our 256 &times; 256 &times; 256 mm build plate. E-JUST Student Dormitory Hub.
+                      Calibrated for our 256 &times; 256 &times; 256 mm build plate. Etba3ly 3D Printing Workshop.
                     </div>
                   </td>
                 </tr>
@@ -963,7 +974,7 @@ Deno.serve(async (req) => {
                 </a>
               </div>
               <div style="font-size: 12px; color: #7E828E; margin-top: 12px;">
-                Use your tracking code anytime to inspect live progress and pickup notices.
+                Use your tracking code anytime to inspect live progress and ${meta.isShipping ? 'shipping' : 'fulfillment'} notices.
               </div>
             </td>
           </tr>
@@ -1031,7 +1042,7 @@ Combined Weight:  ${weightGrams}
 Pricing Rate:     ${pricePerGram}
 Slicing Fee:      Waived
 TOTAL:            ${state.isCancelled ? 'CANCELLED (0.00 EGP)' : totalPrice}
-${!state.isCancelled && meta.depositAmount !== null ? `50% Deposit:      ${meta.depositAmount} EGP\nUpon Pickup:      ${meta.remainingAmount} EGP\n` : ''}----------------------------------------
+${!state.isCancelled && meta.depositAmount !== null ? `50% Deposit:      ${meta.depositAmount} EGP\n${meta.isShipping ? 'Upon Delivery:' : 'Upon Pickup:'}    ${meta.remainingAmount} EGP\n` : ''}----------------------------------------
 
 Track your order:
 ${trackUrl}

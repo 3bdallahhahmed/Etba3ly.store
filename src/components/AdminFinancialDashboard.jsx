@@ -15,6 +15,7 @@ import {
   isOptionalTableAvailable,
   markOptionalTableResult
 } from '../utils/siteConfigPersistence';
+import { getDeliveryModeFromOrder } from '../utils/orderNotes';
 
 export default function AdminFinancialDashboard({
   orders = [],
@@ -161,7 +162,7 @@ export default function AdminFinancialDashboard({
       const isCompleted = o.status === 'completed' || o.status === 'done';
       const weight = Number(o.weightgrams) || Number(o.weight_grams) || 0;
       const hours = Number(o.printhours) || Number(o.estimated_hours) || (weight > 0 ? (weight / 35) : 0);
-      const deliveryMode = o.delivery_mode || o.deliverymode || 'pickup';
+      const deliveryMode = getDeliveryModeFromOrder(o);
       const referralCode = o.referral_code || o.referral;
 
       // Re-evaluate through core pricing engine

@@ -24,7 +24,12 @@ import { estimatePrintMetrics } from "./slicer/slicerEngine.js";
 import { parseAndOrientModelFile, renderStlThumbnail } from "./slicer/stlThumbnail.js";
 import { processPartImageFile } from "./utils/partImageProcessor.js";
 import { upscaleImageFile } from "./utils/imageUpscaler.js";
-import { getCleanCustomerNotes } from "./utils/orderNotes.js";
+import {
+  getCleanCustomerNotes,
+  getDeliveryModeFromOrder,
+  formatDeliveryMode,
+  normalizeDeliveryMode
+} from "./utils/orderNotes.js";
 import {
   extractSiteConfigMeta,
   stripSiteConfigMeta,
@@ -2259,11 +2264,16 @@ export default function App() {
         weightgrams: weightGrams,
         pricepergram: Math.round((quote.materialCharge / (weightGrams || 1)) * 100) / 100,
         totalprice: calculatedTotal,
+        delivery_mode: normalizeDeliveryMode(deliveryMode),
         tracking_code: trackingCode,
         createdat: new Date().toISOString()
       };
 
-      const { error: insertErr } = await supabase.from("orders").insert([payload]);
+      let { error: insertErr } = await supabase.from("orders").insert([payload]);
+      if (insertErr && /delivery_mode|column|schema cache/i.test(insertErr.message || "")) {
+        const { delivery_mode: _omitDeliveryMode, ...fallbackPayload } = payload;
+        ({ error: insertErr } = await supabase.from("orders").insert([fallbackPayload]));
+      }
       if (insertErr) throw new Error(insertErr.message);
 
       // Dispatch automated order alerts across all configured channels (Email, Telegram, Discord, WhatsApp)
@@ -3095,11 +3105,16 @@ export default function App() {
         weightgrams: 0,
         pricepergram: 0,
         totalprice: total,
+        delivery_mode: normalizeDeliveryMode(deliveryMode),
         tracking_code: trackingCode,
         createdat: new Date().toISOString()
       };
 
-      const { error: insertErr } = await supabase.from("orders").insert([payload]);
+      let { error: insertErr } = await supabase.from("orders").insert([payload]);
+      if (insertErr && /delivery_mode|column|schema cache/i.test(insertErr.message || "")) {
+        const { delivery_mode: _omitDeliveryMode, ...fallbackPayload } = payload;
+        ({ error: insertErr } = await supabase.from("orders").insert([fallbackPayload]));
+      }
       if (insertErr) {
         return { ok: false, error: insertErr.message };
       }
@@ -3497,7 +3512,8 @@ export default function App() {
                     <StatusStepper status={r.status} />
 
                     {(() => {
-                      const delivery = (r.delivery_mode || (r.notes?.match(/\[DELIVERY:([^\]]+)\]/i)?.[1]) || (r.notes?.match(/\[Mode:\s*([^\]|]+)/i)?.[1]) || "pickup").trim();
+                      const delivery = getDeliveryModeFromOrder(r);
+                      const deliveryLabel = formatDeliveryMode(delivery);
                       const depositMatch = r.notes?.match(/\[DEPOSIT:([^\]]+)\]/i) || r.notes?.match(/\[Deposit:\s*([^\]|EGP]+)/i);
                       const depositVal = r.deposit_required !== undefined && r.deposit_required !== null && !isNaN(Number(r.deposit_required))
                         ? Number(r.deposit_required)
@@ -3512,7 +3528,7 @@ export default function App() {
                             <strong style={{ color: "var(--text-primary)" }}>{r.color || "Standard"}</strong>
                           </span>
                           {r.weightgrams > 0 && <span>Weight: <strong style={{ color: "var(--text-primary)" }}>{r.weightgrams} g</strong></span>}
-                          <span>Fulfillment: <strong style={{ color: "var(--text-primary)", textTransform: "capitalize" }}>{delivery}</strong></span>
+                          <span>Fulfillment: <strong style={{ color: "var(--text-primary)" }}>{deliveryLabel}</strong></span>
                           {depositVal !== null && !isNaN(depositVal) && (
                             <span>Deposit: <strong style={{ color: "var(--text-primary)" }}>{Number(depositVal).toFixed(0)} EGP</strong></span>
                           )}
