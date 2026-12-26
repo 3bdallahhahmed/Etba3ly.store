@@ -17,7 +17,14 @@ import { DEVICE_TELEMETRY_SETUP_SQL } from '../utils/printerCloudSync';
 import MathNumberInput from './MathNumberInput';
 import { evaluateMathExpression } from '../utils/mathExpression';
 import { parseOrderFiles } from '../utils/orderFiles';
-import { getCleanCustomerNotes, setCustomerNotesInNotes } from '../utils/orderNotes';
+import {
+  getCleanCustomerNotes,
+  setCustomerNotesInNotes,
+  getDeliveryModeFromOrder,
+  formatDeliveryMode,
+  normalizeDeliveryMode,
+  setDeliveryModeInNotes
+} from '../utils/orderNotes';
 import {
   extractSiteConfigMeta,
   stripSiteConfigMeta,
@@ -145,16 +152,7 @@ function setPrinterInNotes(notes, printer) {
 }
 
 function getDeliveryMode(orderOrNotes) {
-  if (!orderOrNotes) return 'pickup';
-  if (typeof orderOrNotes === 'object') {
-    if (orderOrNotes.delivery_mode) return String(orderOrNotes.delivery_mode).toLowerCase().trim();
-    const notes = orderOrNotes.notes || '';
-    const match = notes.match(/\[DELIVERY:([^\]]+)\]/i) || notes.match(/\[Mode:\s*([^\]|]+)/i);
-    if (match) return match[1].trim().toLowerCase();
-    return 'pickup';
-  }
-  const match = String(orderOrNotes).match(/\[DELIVERY:([^\]]+)\]/i) || String(orderOrNotes).match(/\[Mode:\s*([^\]|]+)/i);
-  return match ? match[1].trim().toLowerCase() : 'pickup';
+  return getDeliveryModeFromOrder(orderOrNotes);
 }
 
 function getOrderDeposit(orderOrNotes) {
@@ -230,6 +228,7 @@ function getOrderPaymentInfo(order) {
 
 let depositColsSupported = true;
 let paymentStatusColsSupported = true;
+let deliveryModeColSupported = true;
 
 function isMissingOrderColumnError(err) {
   return Boolean(
@@ -714,6 +713,7 @@ export default function AdminDashboard({
   // Apple Email Template Preview Modal
   const [showEmailPreviewModal, setShowEmailPreviewModal] = useState(false);
   const [emailPreviewStatus, setEmailPreviewStatus] = useState('queued');
+  const [emailPreviewDeliveryMode, setEmailPreviewDeliveryMode] = useState('shipping');
 
   // Sync Remote Settings from site_config (single source of truth)
   useEffect(() => {
@@ -838,6 +838,49 @@ export default function AdminDashboard({
       addToast(`Assigned to ${printerName}`, 'success');
     } catch (err) {
       console.error('Printer assignment failed:', err);
+      fetchOrders();
+    }
+  };
+
+  const handleUpdateDeliveryMode = async (orderId, nextMode) => {
+    if (!isPersistedOrderId(orderId)) {
+      addToast('Saving order, please wait a moment', 'info');
+      return;
+    }
+    const targetOrder = orders.find(o => o.id === orderId);
+    if (!targetOrder) return;
+    const normalizedMode = normalizeDeliveryMode(nextMode);
+    const updatedNotes = setDeliveryModeInNotes(targetOrder.notes, normalizedMode);
+
+    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, delivery_mode: normalizedMode, notes: updatedNotes } : o));
+    setSelectedOrder(prev => (prev && prev.id === orderId ? { ...prev, delivery_mode: normalizedMode, notes: updatedNotes } : prev));
+    try {
+      if (supabase) {
+        let updateErr = null;
+        if (deliveryModeColSupported) {
+          ({ error: updateErr } = await supabase
+            .from('orders')
+            .update({ delivery_mode: normalizedMode, notes: updatedNotes })
+            .eq('id', orderId));
+          if (isMissingOrderColumnError(updateErr) && /delivery_mode/i.test(updateErr.message || '')) {
+            deliveryModeColSupported = false;
+            ({ error: updateErr } = await supabase
+              .from('orders')
+              .update({ notes: updatedNotes })
+              .eq('id', orderId));
+          }
+        } else {
+          ({ error: updateErr } = await supabase
+            .from('orders')
+            .update({ notes: updatedNotes })
+            .eq('id', orderId));
+        }
+        if (updateErr) throw updateErr;
+      }
+      addToast(`Fulfillment updated: ${formatDeliveryMode(normalizedMode)}`, 'success');
+    } catch (err) {
+      console.error('Fulfillment update failed:', err);
+      addToast('Failed to update fulfillment mode', 'error');
       fetchOrders();
     }
   };
@@ -991,17 +1034,17 @@ export default function AdminDashboard({
     const priceEval = evaluateMathExpression(totalprice, { precision: 2 });
     const resolvedPrice = priceEval.ok ? priceEval.value : Math.max(0, Number(totalprice) || 0);
 
+    const normalizedDelivery = normalizeDeliveryMode(delivery_mode);
     const currentOrder = orders.find(o => o.id === id);
     let updatedNotes = setPrinterInNotes(currentOrder?.notes || '', printer);
     updatedNotes = setOrderQualityInNotes(updatedNotes, { tier, layerHeight, infill, supports });
     updatedNotes = updatedNotes
-      .replace(/\[DELIVERY:[^\]]+\]/gi, '')
       .replace(/\[HOURS:[^\]]+\]/gi, '')
       .replace(/\[Time:[^\]]+\]/gi, '')
-      .replace(/\[Mode:[^\]]+\]/gi, '')
       .trim();
+    updatedNotes = setDeliveryModeInNotes(updatedNotes, normalizedDelivery);
     const depositSync = setDepositAndBalanceInNotes(
-      `${updatedNotes} [DELIVERY:${delivery_mode || 'pickup'}] [HOURS:${printhours || 1}]`.trim(),
+      `${updatedNotes} [HOURS:${printhours || 1}]`.trim(),
       resolvedPrice
     );
     updatedNotes = setCustomerNotesInNotes(depositSync.notes, customerNotes);
@@ -1021,15 +1064,22 @@ export default function AdminDashboard({
     };
     const dbPayload = {
       ...basePayload,
-      deposit_required: depositSync.deposit,
-      remaining_balance: depositSync.remaining
+      ...(depositColsSupported ? {
+        deposit_required: depositSync.deposit,
+        remaining_balance: depositSync.remaining
+      } : {}),
+      ...(deliveryModeColSupported ? {
+        delivery_mode: normalizedDelivery
+      } : {})
     };
 
     const updatedState = {
       ...(currentOrder || {}),
-      ...dbPayload,
+      ...basePayload,
+      deposit_required: depositSync.deposit,
+      remaining_balance: depositSync.remaining,
       printhours: Number(printhours) || 0,
-      delivery_mode: delivery_mode || 'pickup'
+      delivery_mode: normalizedDelivery
     };
 
     setOrders(prev => prev.map(o => o.id === id ? updatedState : o));
@@ -1038,15 +1088,28 @@ export default function AdminDashboard({
 
     try {
       if (supabase) {
+        let payloadToSend = { ...dbPayload };
         let updateErr = null;
-        if (depositColsSupported) {
-          ({ error: updateErr } = await supabase.from('orders').update(dbPayload).eq('id', id));
-          if (isMissingOrderColumnError(updateErr)) {
-            depositColsSupported = false;
-            ({ error: updateErr } = await supabase.from('orders').update(basePayload).eq('id', id));
+        for (let attempt = 0; attempt < 3; attempt++) {
+          ({ error: updateErr } = await supabase.from('orders').update(payloadToSend).eq('id', id));
+          if (!updateErr || !isMissingOrderColumnError(updateErr)) break;
+          const msg = updateErr.message || '';
+          let stripped = false;
+          if (/delivery_mode/i.test(msg) && 'delivery_mode' in payloadToSend) {
+            deliveryModeColSupported = false;
+            delete payloadToSend.delivery_mode;
+            stripped = true;
           }
-        } else {
-          ({ error: updateErr } = await supabase.from('orders').update(basePayload).eq('id', id));
+          if (/deposit_required|remaining_balance/i.test(msg) && ('deposit_required' in payloadToSend || 'remaining_balance' in payloadToSend)) {
+            depositColsSupported = false;
+            delete payloadToSend.deposit_required;
+            delete payloadToSend.remaining_balance;
+            stripped = true;
+          }
+          if (!stripped) {
+            payloadToSend = { ...basePayload };
+            break;
+          }
         }
         if (updateErr) throw updateErr;
       }
@@ -1339,7 +1402,7 @@ export default function AdminDashboard({
     const w = Number(quickOrder.weightGrams) || 0;
     const h = Number(quickOrder.printHours) || 0.5;
     const cleanMatName = Object.values(materials).find(m => m.name.toLowerCase() === String(quickOrder.material || '').toLowerCase())?.name || quickOrder.material || 'PLA';
-    const delivery = quickOrder.deliveryMode || 'pickup';
+    const delivery = normalizeDeliveryMode(quickOrder.deliveryMode);
     const assignedPrinter = quickOrder.printer || 'CC Abdalla';
 
     const calculatedQuote = calculateOrderQuote({
@@ -1390,29 +1453,45 @@ export default function AdminDashboard({
     };
     const dbPayload = {
       ...basePayload,
-      deposit_required: depositSync.deposit,
-      remaining_balance: depositSync.remaining
+      ...(depositColsSupported ? {
+        deposit_required: depositSync.deposit,
+        remaining_balance: depositSync.remaining
+      } : {}),
+      ...(deliveryModeColSupported ? {
+        delivery_mode: delivery
+      } : {})
     };
 
     setCreatingQuickOrder(true);
     try {
       let insertedRow = null;
       if (supabase) {
+        let payloadToSend = { ...dbPayload };
         let insertErr = null;
-        if (depositColsSupported) {
-          const res = await supabase.from('orders').insert([dbPayload]).select().single();
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const res = await supabase.from('orders').insert([payloadToSend]).select().single();
           insertedRow = res.data || null;
           insertErr = res.error;
-          if (isMissingOrderColumnError(insertErr)) {
+          if (!insertErr || !isMissingOrderColumnError(insertErr)) break;
+          const msg = insertErr.message || '';
+          let stripped = false;
+          if (/delivery_mode/i.test(msg) && 'delivery_mode' in payloadToSend) {
+            deliveryModeColSupported = false;
+            delete payloadToSend.delivery_mode;
+            stripped = true;
+          }
+          if (/deposit_required|remaining_balance/i.test(msg) && ('deposit_required' in payloadToSend || 'remaining_balance' in payloadToSend)) {
             depositColsSupported = false;
+            delete payloadToSend.deposit_required;
+            delete payloadToSend.remaining_balance;
+            stripped = true;
+          }
+          if (!stripped) {
             const retry = await supabase.from('orders').insert([basePayload]).select().single();
             insertedRow = retry.data || null;
             insertErr = retry.error;
+            break;
           }
-        } else {
-          const retry = await supabase.from('orders').insert([basePayload]).select().single();
-          insertedRow = retry.data || null;
-          insertErr = retry.error;
         }
         if (insertErr) throw insertErr;
       }
@@ -1425,7 +1504,7 @@ export default function AdminDashboard({
           deposit_paid: Number(insertedRow.deposit_paid || 0),
           deposit_required: insertedRow.deposit_required ?? depositSync.deposit,
           remaining_balance: insertedRow.remaining_balance ?? finalPrice,
-          delivery_mode: insertedRow.delivery_mode || delivery,
+          delivery_mode: getDeliveryModeFromOrder({ ...insertedRow, notes: insertedRow.notes || enrichedNotes }),
           printhours: insertedRow.printhours ?? h
         };
         setOrders(prev => [finalRow, ...prev.filter(o => o.id !== finalRow.id && o.tracking_code !== finalRow.tracking_code)]);
@@ -3882,6 +3961,27 @@ export default function AdminDashboard({
                       </select>
                     </div>
 
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
+                      <span style={{ color: theme.textSecondary }}>Fulfillment</span>
+                      <select
+                        value={getDeliveryMode(selectedOrder)}
+                        onChange={e => handleUpdateDeliveryMode(selectedOrder.id, e.target.value)}
+                        style={{
+                          padding: '4px 10px',
+                          borderRadius: 6,
+                          background: theme.surface,
+                          border: `1px solid ${theme.border}`,
+                          color: theme.text,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        <option value="pickup">Pickup</option>
+                        <option value="shipping">Nationwide Shipping</option>
+                      </select>
+                    </div>
+
                     {/* Quality Profile Badge */}
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
                       <span style={{ color: theme.textSecondary }}>Quality Profile</span>
@@ -4140,7 +4240,7 @@ export default function AdminDashboard({
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
                       <span style={{ color: theme.textSecondary }}>Fulfillment Mode</span>
-                      <strong style={{ color: theme.text, textTransform: 'capitalize' }}>{getDeliveryMode(selectedOrder)}</strong>
+                      <strong style={{ color: theme.text }}>{formatDeliveryMode(getDeliveryMode(selectedOrder))}</strong>
                     </div>
                     {/* Quality Settings Detailed Breakdown */}
                     <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
@@ -4669,7 +4769,7 @@ export default function AdminDashboard({
                   onChange={e => setEditingOrderData({ ...editingOrderData, delivery_mode: e.target.value })}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 >
-                  <option value="pickup">Campus Pickup (E-JUST)</option>
+                  <option value="pickup">Pickup</option>
                   <option value="shipping">Nationwide Shipping</option>
                 </select>
               </div>
@@ -4897,6 +4997,20 @@ export default function AdminDashboard({
 
             <div>
               <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
+                Fulfillment
+              </label>
+              <select
+                value={normalizeDeliveryMode(quickOrder.deliveryMode)}
+                onChange={e => setQuickOrder({ ...quickOrder, deliveryMode: e.target.value })}
+                style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
+              >
+                <option value="pickup">Pickup</option>
+                <option value="shipping">Nationwide Shipping</option>
+              </select>
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                 Customer / Job Note (Optional)
               </label>
               <textarea
@@ -4952,6 +5066,7 @@ export default function AdminDashboard({
       {/* 5. MODAL: REVIEW-STYLE ORDER EMAIL PREVIEW */}
       {/* ───────────────────────────────────────────────────────────── */}
       {showEmailPreviewModal && (() => {
+        const previewIsShipping = emailPreviewDeliveryMode === 'shipping';
         const previewThemes = {
           queued: {
             badge: 'QUEUED',
@@ -4998,10 +5113,14 @@ export default function AdminDashboard({
             accentLight: '#4ADE80',
             bannerBg: '#0E261A',
             pillText: '#051A0E',
-            subtitle: 'INSPECTED & PACKAGED - READY FOR COLLECTION',
-            title: 'Print Completed & Ready',
-            desc: 'Your 3D print has completed manufacturing, supports have been removed, and the part passed post-print quality control. Your order is ready for pickup at the E-JUST Dormitory Hub — please bring your tracking code.',
-            cta: 'View Pickup Details',
+            subtitle: previewIsShipping
+              ? 'INSPECTED & PACKAGED - PREPARING FOR DISPATCH'
+              : 'INSPECTED & PACKAGED - READY FOR COLLECTION',
+            title: previewIsShipping ? 'Print Completed & Ready to Ship' : 'Print Completed & Ready',
+            desc: previewIsShipping
+              ? 'Your 3D print has completed manufacturing, supports have been removed, and the part passed post-print quality control. Your order is being packaged for nationwide shipping and we will share courier details once dispatched.'
+              : 'Your 3D print has completed manufacturing, supports have been removed, and the part passed post-print quality control. Your order is ready for pickup — please bring your tracking code.',
+            cta: previewIsShipping ? 'View Shipping Details' : 'View Pickup Details',
             stepIdx: 3,
             isCancelled: false
           },
@@ -5104,6 +5223,38 @@ export default function AdminDashboard({
                   ))}
                 </div>
 
+                <div style={{
+                  display: 'flex',
+                  background: theme.canvas,
+                  borderRadius: 980,
+                  padding: 2,
+                  border: `1px solid ${theme.border}`
+                }}>
+                  {[
+                    { id: 'shipping', label: 'Shipping' },
+                    { id: 'pickup', label: 'Pickup' }
+                  ].map(modeTab => (
+                    <button
+                      key={modeTab.id}
+                      type="button"
+                      onClick={() => setEmailPreviewDeliveryMode(modeTab.id)}
+                      style={{
+                        padding: '4px 10px',
+                        borderRadius: 980,
+                        border: 'none',
+                        background: emailPreviewDeliveryMode === modeTab.id ? (isAppleDark ? '#2C2C2E' : '#FFFFFF') : 'transparent',
+                        color: emailPreviewDeliveryMode === modeTab.id ? theme.text : theme.textSecondary,
+                        fontSize: 11,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        boxShadow: emailPreviewDeliveryMode === modeTab.id ? '0 1px 3px rgba(0,0,0,0.12)' : 'none'
+                      }}
+                    >
+                      {modeTab.label}
+                    </button>
+                  ))}
+                </div>
+
                 <button
                   type="button"
                   onClick={() => setShowEmailPreviewModal(false)}
@@ -5151,7 +5302,7 @@ export default function AdminDashboard({
                       ETBA3LY<span style={{ color: '#FF8000' }}>.STORE</span>
                     </div>
                     <div style={{ fontSize: 11, fontWeight: 600, color: '#AEAEB2', marginTop: 2 }}>
-                      Centurai Print OS · E-JUST Campus Hub
+                      Centurai Print OS · Precision 3D Printing
                     </div>
                   </div>
                   <div style={{ textAlign: 'right' }}>
@@ -5338,7 +5489,7 @@ export default function AdminDashboard({
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                         <span style={{ color: '#AEAEB2' }}>Fulfillment</span>
-                        <strong style={{ color: '#F0F0F5' }}>Campus Pickup</strong>
+                        <strong style={{ color: '#F0F0F5' }}>{previewIsShipping ? 'Nationwide Shipping' : 'Pickup'}</strong>
                       </div>
                     </div>
                   </div>
@@ -5356,7 +5507,7 @@ export default function AdminDashboard({
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                         <span style={{ color: '#AEAEB2' }}>Email</span>
-                        <strong style={{ color: '#F0F0F5' }}>student@ejust.edu.eg</strong>
+                        <strong style={{ color: '#F0F0F5' }}>customer@example.com</strong>
                       </div>
                     </div>
                   </div>
@@ -5392,12 +5543,12 @@ export default function AdminDashboard({
                     {!st.isCancelled && (
                       <div style={{ marginTop: 10, padding: '9px 12px', background: '#161922', border: '1px solid #2C3140', borderRadius: 8, display: 'flex', justifyContent: 'space-between', fontSize: 12.5, color: '#AEAEB2' }}>
                         <span>50% Deposit: <strong style={{ color: '#34C759' }}>79 EGP</strong></span>
-                        <span>Upon Pickup: <strong style={{ color: '#F0F0F5' }}>79 EGP</strong></span>
+                        <span>{previewIsShipping ? 'Upon Delivery:' : 'Upon Pickup:'} <strong style={{ color: '#F0F0F5' }}>79 EGP</strong></span>
                       </div>
                     )}
 
                     <div style={{ fontSize: 11.5, color: '#7E828E', marginTop: 10 }}>
-                      Calibrated for our 256 &times; 256 &times; 256 mm build plate. E-JUST Student Dormitory Hub.
+                      Calibrated for our 256 &times; 256 &times; 256 mm build plate. Etba3ly 3D Printing Workshop.
                     </div>
                   </div>
                 </div>

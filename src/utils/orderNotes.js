@@ -52,3 +52,66 @@ export function setCustomerNotesInNotes(rawNotes, nextCustomerNotes) {
   }
   return `${cleanCustomer} ${preservedTags.join(' ')}`.trim();
 }
+
+/**
+ * Normalize a delivery mode value to 'shipping' or 'pickup'.
+ */
+export function normalizeDeliveryMode(mode) {
+  const s = String(mode || 'pickup').toLowerCase().trim();
+  if (s.includes('ship') || s.includes('deliver')) return 'shipping';
+  return 'pickup';
+}
+
+/**
+ * Return true when an order or raw delivery mode represents shipping/delivery.
+ */
+export function isShippingDelivery(orderOrMode) {
+  if (!orderOrMode) return false;
+  if (typeof orderOrMode === 'object') {
+    return getDeliveryModeFromOrder(orderOrMode) === 'shipping';
+  }
+  return normalizeDeliveryMode(orderOrMode) === 'shipping';
+}
+
+/**
+ * Resolve an order's delivery mode ('shipping' | 'pickup').
+ * Prefers the explicit [DELIVERY:...] / [Mode:...] tag in notes over the
+ * orders.delivery_mode column default ('pickup') so legacy rows whose column
+ * was never written still reflect shipping accurately.
+ */
+export function getDeliveryModeFromOrder(orderOrNotes) {
+  if (!orderOrNotes) return 'pickup';
+  if (typeof orderOrNotes === 'object') {
+    const notes = String(orderOrNotes.notes || '');
+    const match = notes.match(/\[DELIVERY:([^\]]+)\]/i) || notes.match(/\[Mode:\s*([^\]|]+)/i);
+    if (match) return normalizeDeliveryMode(match[1]);
+    const colVal = orderOrNotes.delivery_mode ?? orderOrNotes.deliverymode;
+    if (colVal !== undefined && colVal !== null && String(colVal).trim() !== '') {
+      return normalizeDeliveryMode(colVal);
+    }
+    return 'pickup';
+  }
+  const match = String(orderOrNotes).match(/\[DELIVERY:([^\]]+)\]/i) || String(orderOrNotes).match(/\[Mode:\s*([^\]|]+)/i);
+  if (match) return normalizeDeliveryMode(match[1]);
+  return 'pickup';
+}
+
+/**
+ * Human-readable fulfillment label for UI and emails.
+ */
+export function formatDeliveryMode(mode) {
+  return normalizeDeliveryMode(mode) === 'shipping' ? 'Nationwide Shipping' : 'Pickup';
+}
+
+/**
+ * Replace any existing [DELIVERY:...] / [Mode:...] tag in notes with the normalized tag.
+ */
+export function setDeliveryModeInNotes(rawNotes, mode) {
+  const normalized = normalizeDeliveryMode(mode);
+  const clean = String(rawNotes || '')
+    .replace(/\[DELIVERY:[^\]]*\]/gi, '')
+    .replace(/\[Mode:[^\]]*\]/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return clean ? `${clean} [DELIVERY:${normalized}]` : `[DELIVERY:${normalized}]`;
+}

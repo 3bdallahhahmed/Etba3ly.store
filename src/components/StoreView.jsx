@@ -449,7 +449,7 @@ function ProductModal({
       ? parts.map((p) => `${p.label}: ${partColors[p.key].name}`)
       : [`${product.colorLabel || 'Color'}: ${color.name}`]),
     ...selectedOptionLines,
-    `Fulfillment: ${deliveryMode === 'shipping' ? 'Delivery' : 'Campus Pickup'}`,
+    `Fulfillment: ${deliveryMode === 'shipping' ? 'Nationwide Shipping' : 'Campus Pickup'}`,
     ...(customerNote.trim() ? [`Note: ${customerNote.trim()}`] : []),
     `Total: ${formatPrice(total)}`,
   ].join('\n');
@@ -718,7 +718,7 @@ function ProductModal({
                     onClick={() => setDeliveryMode('shipping')}
                     disabled={isSoldOut}
                   >
-                    Delivery
+                    Nationwide Shipping
                   </button>
                 </div>
               </div>
