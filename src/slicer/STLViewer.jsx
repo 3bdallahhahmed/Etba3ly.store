@@ -6,7 +6,6 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { parseModelArrayBuffer } from './modelLoader.js';
 import {
-  PRINTER_PROFILES,
   autoOrientForPrinting,
   rotateModelOnBed,
   estimatePrintMetrics,

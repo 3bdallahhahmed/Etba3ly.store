@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
 import STLViewer from "../slicer/STLViewer.jsx";
-import { SERVICE_TIERS } from "./ServiceTierSelector.jsx";
 import { buildWhatsAppUrl } from "../utils/whatsapp.js";
 import { parseFilamentCatalog } from "../utils/pricingEngine.js";
 
@@ -9,25 +8,25 @@ const QUALITY_OPTIONS = [
     id: "economy",
     title: "Fast",
     subtitle: "Quicker & budget",
-    layerHeight: SERVICE_TIERS.economy.layerHeight,
-    infill: SERVICE_TIERS.economy.infill,
-    nozzle: SERVICE_TIERS.economy.nozzle
+    layerHeight: 0.28,
+    infill: 15,
+    nozzle: 0.40
   },
   {
     id: "standard",
     title: "Standard",
     subtitle: "Balanced finish",
-    layerHeight: SERVICE_TIERS.standard.layerHeight,
-    infill: SERVICE_TIERS.standard.infill,
-    nozzle: SERVICE_TIERS.standard.nozzle
+    layerHeight: 0.20,
+    infill: 20,
+    nozzle: 0.40
   },
   {
     id: "professional",
     title: "Fine",
     subtitle: "Smooth detail",
-    layerHeight: SERVICE_TIERS.professional.layerHeight,
-    infill: SERVICE_TIERS.professional.infill,
-    nozzle: SERVICE_TIERS.professional.nozzle
+    layerHeight: 0.12,
+    infill: 25,
+    nozzle: 0.40
   }
 ];
 

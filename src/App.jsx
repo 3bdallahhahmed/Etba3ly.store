@@ -10,8 +10,6 @@ import {
   DEFAULT_PRICING_SETTINGS,
   DEFAULT_MATERIAL_RATES,
   parseFilamentCatalog,
-  serializeFilamentCatalog,
-  normalizeMaterialKey,
   resolveMaterialRateEntry,
   sanitizeFilamentName
 } from "./utils/pricingEngine";
@@ -20,7 +18,6 @@ import { createClient } from "@supabase/supabase-js";
 import { Canvas, useFrame } from "@react-three/fiber";
 import { Environment, Float, Html, useProgress, useGLTF, useEnvironment } from "@react-three/drei";
 import * as THREE from "three";
-import STLViewer from "./slicer/STLViewer.jsx";
 import { estimatePrintMetrics } from "./slicer/slicerEngine.js";
 import { parseAndOrientModelFile, renderStlThumbnail } from "./slicer/stlThumbnail.js";
 import { processPartImageFile } from "./utils/partImageProcessor.js";

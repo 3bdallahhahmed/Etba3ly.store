@@ -2,11 +2,9 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   DEFAULT_PRICING_SETTINGS,
   DEFAULT_MATERIAL_RATES,
-  DEFAULT_SHIPPING_ZONES,
   calculateOrderQuote,
   calculatePartnerDistributions,
   makeFilamentKey,
-  normalizeMaterialKey,
   resolveMaterialRateEntry,
   sanitizeFilamentName,
   serializeFilamentCatalog,
