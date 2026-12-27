@@ -34,7 +34,12 @@ export default function AdminFinancialDashboard({
   const [materialRates, setMaterialRates] = useState(() => {
     try {
       const cached = localStorage.getItem('etba3ly_material_rates');
-      if (cached) return { ...DEFAULT_MATERIAL_RATES, ...JSON.parse(cached) };
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+          return parsed;
+        }
+      }
     } catch {}
     return { ...DEFAULT_MATERIAL_RATES };
   });
@@ -1235,20 +1240,6 @@ export default function AdminFinancialDashboard({
                 step="0.5"
                 value={settings.printing_hourly_rate}
                 onChange={e => setSettings({ ...settings, printing_hourly_rate: parseFloat(e.target.value) || 0 })}
-                className="input-field"
-                style={{ width: '100%' }}
-              />
-            </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: 'var(--text-tertiary)', textTransform: 'uppercase', marginBottom: 6 }}>
-                Campus Pickup Minimum (EGP)
-              </label>
-              <input
-                type="number"
-                step="5"
-                value={settings.pickup_minimum}
-                onChange={e => setSettings({ ...settings, pickup_minimum: parseFloat(e.target.value) || 0 })}
                 className="input-field"
                 style={{ width: '100%' }}
               />

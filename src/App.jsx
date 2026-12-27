@@ -12,7 +12,8 @@ import {
   parseFilamentCatalog,
   serializeFilamentCatalog,
   normalizeMaterialKey,
-  resolveMaterialRateEntry
+  resolveMaterialRateEntry,
+  sanitizeFilamentName
 } from "./utils/pricingEngine";
 import React, { useState, useEffect, useRef, Suspense, useMemo, useCallback } from "react";
 import { createClient } from "@supabase/supabase-js";
@@ -1137,6 +1138,10 @@ export default function App() {
   }, [newOrder.material, materialRates, config.price_per_gram]);
 
   const itemEstimates = useMemo(() => {
+    const activePricingSettings = {
+      micro_order_weight_threshold: parseFloat(config.micro_order_weight_threshold) || 17,
+      micro_order_flat_price: parseFloat(config.micro_order_flat_price) || 50
+    };
     return orderItems.map((item) => {
       if ((item.kind !== "stl" && item.kind !== "3mf") || !item.geometry) {
         return { id: item.id, estimate: null };
@@ -1147,11 +1152,13 @@ export default function App() {
         nozzleSize: orderNozzle || (orderLayerHeight <= 0.10 ? 0.20 : 0.40),
         enableSupports,
         materialKey: newOrder.material || "pla",
-        pricePerGram: activeOrderRate
+        pricePerGram: activeOrderRate,
+        materialRates,
+        pricingSettings: activePricingSettings
       });
       return { id: item.id, estimate };
     });
-  }, [orderItems, orderInfill, orderLayerHeight, orderNozzle, enableSupports, newOrder.material, activeOrderRate]);
+  }, [orderItems, orderInfill, orderLayerHeight, orderNozzle, enableSupports, newOrder.material, activeOrderRate, materialRates, config.micro_order_weight_threshold, config.micro_order_flat_price]);
 
   const orderSummary = useMemo(() => {
     let totalPieces = 0;
@@ -1503,14 +1510,21 @@ export default function App() {
       let updatedColor = prev.color;
 
       if (available.length > 0) {
-        const isCurrentValid = prev.material && available.some(m => m.name.toLowerCase() === prev.material.toLowerCase());
-        if (!isCurrentValid) {
-          updatedMaterial = available[0].name;
-        }
+        const matched = prev.material
+          ? available.find(m => m.name.toLowerCase() === prev.material.toLowerCase())
+          : null;
+        updatedMaterial = matched ? matched.name : available[0].name;
       } else if (config.materials) {
-        const activeMats = config.materials.split(',').map(m => m.replace(/\[restocking\]/gi, '').trim()).filter(Boolean);
-        if (activeMats.length > 0 && (!prev.material || !activeMats.some(m => m.toLowerCase() === prev.material.toLowerCase()))) {
-          updatedMaterial = activeMats[0];
+        const activeMats = config.materials
+          .split(',')
+          .filter(m => !m.toLowerCase().includes('[restocking]'))
+          .map(m => sanitizeFilamentName(m))
+          .filter(Boolean);
+        if (activeMats.length > 0) {
+          const matched = prev.material
+            ? activeMats.find(m => m.toLowerCase() === prev.material.toLowerCase())
+            : null;
+          updatedMaterial = matched || activeMats[0];
         }
       }
 
@@ -1577,45 +1591,39 @@ export default function App() {
         const { cleanWhyText, pricingConfig, storeConfig } = extractSiteConfigMeta(data);
         const cleanWhy = cleanWhyText || DEFAULT_CONFIG.why_text;
 
-        const isLegacy =
-          !data.hero_title ||
-          data.hero_title.includes("F1") ||
-          data.brand_name === "JUST print" ||
-          data.brand_name === "PrintQueue" ||
-          (data.why_title && data.why_title.includes("Speed"));
+        const brandNameClean =
+          !data.brand_name || data.brand_name === "JUST print" || data.brand_name === "PrintQueue"
+            ? "Etba3ly"
+            : data.brand_name;
+        const heroTitleClean =
+          !data.hero_title || data.hero_title.includes("F1")
+            ? DEFAULT_CONFIG.hero_title
+            : data.hero_title;
+        const whyTitleClean =
+          !data.why_title || data.why_title.includes("Speed")
+            ? DEFAULT_CONFIG.why_title
+            : data.why_title;
 
         const pricingOverrides = pricingConfig && typeof pricingConfig === "object"
           ? {
               ...(pricingConfig.micro_order_weight_threshold !== undefined ? { micro_order_weight_threshold: Number(pricingConfig.micro_order_weight_threshold) } : {}),
               ...(pricingConfig.micro_order_flat_price !== undefined ? { micro_order_flat_price: Number(pricingConfig.micro_order_flat_price) } : {}),
-              ...(pricingConfig.pickup_minimum !== undefined ? { pickup_minimum: Number(pricingConfig.pickup_minimum) } : {}),
               ...(pricingConfig.shipping_minimum !== undefined ? { shipping_minimum: Number(pricingConfig.shipping_minimum) } : {}),
             }
           : {};
 
-        const finalConfig = isLegacy ? {
+        const finalConfig = {
           ...DEFAULT_CONFIG,
           ...data,
           ...pricingOverrides,
-          telegram_bot_token: data.telegram_bot_token || storedTelegramToken,
-          telegram_chat_id: data.telegram_chat_id || storedTelegramChatId,
-          discord_webhook_url: data.discord_webhook_url || storedDiscordWebhook,
-          whatsapp_api_key: data.whatsapp_api_key || storedWhatsappApiKey,
-          brand_name: "Etba3ly",
-          hero_title: DEFAULT_CONFIG.hero_title,
-          hero_subtitle: DEFAULT_CONFIG.hero_subtitle,
-          why_title: DEFAULT_CONFIG.why_title,
+          brand_name: brandNameClean,
+          hero_title: heroTitleClean,
+          hero_subtitle: data.hero_subtitle || DEFAULT_CONFIG.hero_subtitle,
+          why_title: whyTitleClean,
           why_text: cleanWhy || DEFAULT_CONFIG.why_text,
-          materials: DEFAULT_CONFIG.materials,
-          colors: DEFAULT_CONFIG.colors,
-          price_per_gram: data.price_per_gram || DEFAULT_CONFIG.price_per_gram,
-          price_review_threshold: effectiveThreshold,
-          pricing_config: pricingConfig,
-          store_config: storeConfig,
-        } : {
-          ...data,
-          ...pricingOverrides,
-          why_text: cleanWhy || DEFAULT_CONFIG.why_text,
+          materials: (data.materials && String(data.materials).trim()) ? data.materials : DEFAULT_CONFIG.materials,
+          colors: (data.colors && String(data.colors).trim()) ? data.colors : DEFAULT_CONFIG.colors,
+          price_per_gram: Number(data.price_per_gram) > 0 ? Number(data.price_per_gram) : DEFAULT_CONFIG.price_per_gram,
           telegram_bot_token: data.telegram_bot_token || storedTelegramToken,
           telegram_chat_id: data.telegram_chat_id || storedTelegramChatId,
           discord_webhook_url: data.discord_webhook_url || storedDiscordWebhook,
@@ -1628,7 +1636,12 @@ export default function App() {
         setConfig(finalConfig);
         if (pricingConfig) {
           try {
-            localStorage.setItem("etba3ly_pricing_settings", JSON.stringify({ ...DEFAULT_PRICING_SETTINGS, ...pricingConfig }));
+            const effectiveMicroFlat = Number(pricingConfig.micro_order_flat_price ?? DEFAULT_PRICING_SETTINGS.micro_order_flat_price) || 50;
+            localStorage.setItem("etba3ly_pricing_settings", JSON.stringify({
+              ...DEFAULT_PRICING_SETTINGS,
+              ...pricingConfig,
+              pickup_minimum: effectiveMicroFlat
+            }));
           } catch {}
         }
         if (storeConfig) {
@@ -1636,9 +1649,9 @@ export default function App() {
             localStorage.setItem("etba3ly_store_config", JSON.stringify(storeConfig));
           } catch {}
         }
-        if (data.materials || data.why_text) {
+        if (finalConfig.materials || data.why_text) {
           const effectiveStudentRate = parseFloat(finalConfig.price_per_gram) || 3.5;
-          const activeRates = parseFilamentCatalog(data.materials, data.why_text, effectiveStudentRate);
+          const activeRates = parseFilamentCatalog(finalConfig.materials, data.why_text, effectiveStudentRate);
           if (activeRates && Object.keys(activeRates).length > 0) {
             setMaterialRates(activeRates);
             try { localStorage.setItem('etba3ly_material_rates', JSON.stringify(activeRates)); } catch (e) {}
@@ -2042,7 +2055,8 @@ export default function App() {
 
   function handleResetOrderFlow() {
     const firstAvailable = Object.values(materialRates).find((m) => m && m.in_stock !== false);
-    const defMat = firstAvailable ? firstAvailable.name : (config.materials ? config.materials.split(",")[0].trim() : "PLA");
+    const fallbackRawMat = config.materials ? config.materials.split(",")[0] : "PLA";
+    const defMat = firstAvailable ? firstAvailable.name : (sanitizeFilamentName(fallbackRawMat) || "PLA");
     const defCol = config.colors ? config.colors.split(",")[0].trim() : "White";
     setOrderItems([]);
     setFileError("");
@@ -2162,27 +2176,29 @@ export default function App() {
       const deliveryMode = newOrder.deliveryMode || "pickup";
       const referralCode = typeof window !== "undefined" ? (localStorage.getItem("etba3ly_referral") || null) : null;
 
-      const normMatKey = normalizeMaterialKey(newOrder.material || "PLA");
       const baseRate = parseFloat(config.price_per_gram) || 3.5;
-      const customMatsWithActiveRate = { ...materialRates };
-      const resolvedMat = resolveMaterialRateEntry(materialRates, newOrder.material || "PLA", baseRate);
+      const selectedMatName = newOrder.material || "PLA";
+      const resolvedMat = resolveMaterialRateEntry(materialRates, selectedMatName, baseRate);
       const resolvedRate = resolvedMat.selling_rate;
-      customMatsWithActiveRate[normMatKey] = {
-        ...(resolvedMat.entry || {}),
-        name: resolvedMat.entry?.name || newOrder.material || "PLA",
-        selling_rate: resolvedRate,
-        cost: resolvedMat.cost
+      const customMatsWithActiveRate = {
+        ...materialRates,
+        [resolvedMat.key]: {
+          ...(resolvedMat.entry || {}),
+          name: resolvedMat.entry?.name || selectedMatName,
+          selling_rate: resolvedRate,
+          cost: resolvedMat.cost
+        }
       };
 
       const quote = calculateOrderQuote({
-        items: [{ weightGrams, printHours, materialKey: normMatKey }],
+        items: [{ weightGrams, printHours, materialKey: selectedMatName }],
         deliveryMode,
         referralCode,
         customMaterials: customMatsWithActiveRate,
         customSettings: {
           micro_order_weight_threshold: parseFloat(config.micro_order_weight_threshold) || 17,
           micro_order_flat_price: parseFloat(config.micro_order_flat_price) || 50,
-          pickup_minimum: parseFloat(config.pickup_minimum) || 50
+          shipping_minimum: parseFloat(config.shipping_minimum) || 150
         }
       });
       const microThreshold = parseFloat(config.micro_order_weight_threshold) || 17.0;
@@ -2196,7 +2212,8 @@ export default function App() {
       const cleanNotes = (newOrder.notes || "").trim();
 
       const firstAvailable = Object.values(materialRates).find(m => m && m.in_stock !== false);
-      const defMat = firstAvailable ? firstAvailable.name : (config.materials ? config.materials.split(',')[0].trim() : "PLA");
+      const fallbackRawMat = config.materials ? config.materials.split(',')[0] : "PLA";
+      const defMat = firstAvailable ? firstAvailable.name : (sanitizeFilamentName(fallbackRawMat) || "PLA");
       const defCol = config.colors ? config.colors.split(',')[0].trim() : "White";
       const finalMaterial = (newOrder.material || defMat).trim();
       const finalColor = (newOrder.color || defCol).trim();
@@ -3535,7 +3552,9 @@ export default function App() {
                           {r.totalprice > 0 ? (
                             <span style={{ marginLeft: "auto" }}>Price: <strong style={{ color: "var(--accent)", fontSize: 15 }}>{r.totalprice.toFixed(2)} EGP</strong></span>
                           ) : (
-                            <span style={{ marginLeft: "auto", color: "var(--text-tertiary)", fontSize: 12 }}>Rate: {config.price_per_gram} EGP/g</span>
+                            <span style={{ marginLeft: "auto", color: "var(--text-tertiary)", fontSize: 12 }}>
+                              Rate: {Number(resolveMaterialRateEntry(materialRates, r.material || "PLA", parseFloat(config.price_per_gram) || 3.5).selling_rate.toFixed(3))} EGP/g
+                            </span>
                           )}
                         </div>
                       );

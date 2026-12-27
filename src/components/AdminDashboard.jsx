@@ -5,7 +5,10 @@ import {
   DEFAULT_SHIPPING_ZONES,
   calculateOrderQuote,
   calculatePartnerDistributions,
+  makeFilamentKey,
   normalizeMaterialKey,
+  resolveMaterialRateEntry,
+  sanitizeFilamentName,
   serializeFilamentCatalog,
   parseFilamentCatalog,
   getColorHex
@@ -500,9 +503,11 @@ export default function AdminDashboard({
       const goalCached = localStorage.getItem('etba3ly_weekly_grams_goal');
       if (cached) {
         const parsed = JSON.parse(cached);
+        const microFlat = Number(parsed.micro_order_flat_price ?? DEFAULT_PRICING_SETTINGS.micro_order_flat_price) || 50;
         return {
           ...DEFAULT_PRICING_SETTINGS,
           ...parsed,
+          pickup_minimum: microFlat,
           weekly_grams_goal: goalCached ? Number(goalCached) : (Number(parsed.weekly_grams_goal) || 500),
           setup_fee: 0,
           printing_hourly_rate: 0,
@@ -566,7 +571,10 @@ export default function AdminDashboard({
     }
   };
 
-  const [internalMaterials, setInternalMaterials] = useState(() => {
+  const [draftMaterials, setDraftMaterials] = useState(() => {
+    if (propMaterials && typeof propMaterials === 'object' && Object.keys(propMaterials).length > 0) {
+      return propMaterials;
+    }
     try {
       const cached = localStorage.getItem('etba3ly_material_rates');
       if (cached) {
@@ -579,19 +587,44 @@ export default function AdminDashboard({
     return { ...DEFAULT_MATERIAL_RATES };
   });
 
-  const materials = propMaterials || internalMaterials;
-  const setMaterials = propSetMaterials || setInternalMaterials;
+  const materials = draftMaterials;
+  const materialsRef = useRef(draftMaterials);
+  materialsRef.current = draftMaterials;
+
+  const setMaterials = (next) => {
+    setDraftMaterials(prev => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      materialsRef.current = resolved;
+      return resolved;
+    });
+  };
 
   const materialsDirtyRef = useRef(false);
-  const savedMaterialsRef = useRef(materials);
+  const savedMaterialsRef = useRef(draftMaterials);
+  const saveSeqRef = useRef(0);
+  const completedSaveSeqRef = useRef(0);
   const [isPricingDirty, setIsPricingDirty] = useState(false);
   const markPricingDirty = () => {
     materialsDirtyRef.current = true;
     setIsPricingDirty(true);
   };
 
+  useEffect(() => {
+    if (
+      propMaterials &&
+      typeof propMaterials === 'object' &&
+      Object.keys(propMaterials).length > 0 &&
+      !materialsDirtyRef.current &&
+      saveSeqRef.current === completedSaveSeqRef.current
+    ) {
+      setDraftMaterials(propMaterials);
+      materialsRef.current = propMaterials;
+      savedMaterialsRef.current = propMaterials;
+    }
+  }, [propMaterials]);
+
   const [isAddFilamentOpen, setIsAddFilamentOpen] = useState(false);
-  const [newFilament, setNewFilament] = useState({ name: '', selling_rate: 3.0, cost: 0.66 });
+  const [newFilament, setNewFilament] = useState({ name: '', selling_rate: 3.5, cost: 0.66 });
 
   const [colorsList, setColorsList] = useState(() => (config?.colors || 'White, Black, Silver, Red, Orange, Marble White, Sky Blue, Green').split(',').map(c => c.trim()).filter(Boolean));
   const [newColorInput, setNewColorInput] = useState('');
@@ -636,7 +669,6 @@ export default function AdminDashboard({
       const cleanWhyText = stripSiteConfigMeta(cmsData.why_text);
       const parsedCmsRate = parseFloat(cmsData.price_per_gram);
       const newRate = Number.isFinite(parsedCmsRate) && parsedCmsRate > 0 ? parsedCmsRate : 3.5;
-      const rateChangedInCms = Math.abs(newRate - (parseFloat(config?.price_per_gram) || 3.5)) > 0.0001;
 
       const updatePayload = {
         hero_title: cmsData.hero_title,
@@ -644,18 +676,11 @@ export default function AdminDashboard({
         why_title: cmsData.why_title,
         why_text: cleanWhyText,
         price_per_gram: newRate,
-        whatsapp_number: (cmsData.whatsapp_number || "").trim()
+        whatsapp_number: (cmsData.whatsapp_number || "").trim(),
+        ...(config?.brand_name === 'JUST print' || config?.brand_name === 'PrintQueue'
+          ? { brand_name: 'Etba3ly' }
+          : {})
       };
-
-      const updatedMaterials = { ...materials };
-      if (rateChangedInCms && updatedMaterials.pla) {
-        updatedMaterials.pla = { ...updatedMaterials.pla, selling_rate: newRate };
-      } else if (!updatedMaterials.pla) {
-        updatedMaterials.pla = { name: "PLA", selling_rate: newRate, cost: 0.66, in_stock: true };
-      }
-
-      const materialsString = serializeFilamentCatalog(updatedMaterials);
-      updatePayload.materials = materialsString;
 
       const res = await saveSiteConfigPatch(supabase, config, updatePayload);
       if (!res.ok) {
@@ -663,16 +688,8 @@ export default function AdminDashboard({
         return;
       }
 
-      setMaterials(updatedMaterials);
-      savedMaterialsRef.current = updatedMaterials;
-      materialsDirtyRef.current = false;
-      setIsPricingDirty(false);
-      try {
-        localStorage.setItem('etba3ly_material_rates', JSON.stringify(updatedMaterials));
-      } catch {}
-
       setConfig(res.config);
-      addToast('Website content and rates updated live!', 'success');
+      addToast('Website content updated live!', 'success');
     } catch (err) {
       console.error(err);
       addToast('Failed to save website content: ' + (err.message || err), 'error');
@@ -718,35 +735,42 @@ export default function AdminDashboard({
   // Sync Remote Settings from site_config (single source of truth)
   useEffect(() => {
     let isMounted = true;
+    const isEditingOrSaving = () =>
+      materialsDirtyRef.current || saveSeqRef.current !== completedSaveSeqRef.current;
+
     async function loadRemote() {
       try {
         const { pricingConfig } = extractSiteConfigMeta(config);
         const hasSiteConfigPricingCol = Boolean(config && Object.prototype.hasOwnProperty.call(config, 'pricing_config'));
-        if (isMounted && pricingConfig && typeof pricingConfig === 'object' && !materialsDirtyRef.current) {
-          setPricingSettings(prev => ({ ...prev, ...pricingConfig }));
+        if (isMounted && pricingConfig && typeof pricingConfig === 'object' && !isEditingOrSaving()) {
+          const microFlat = Number(pricingConfig.micro_order_flat_price ?? DEFAULT_PRICING_SETTINGS.micro_order_flat_price) || 50;
+          const cleanedPricing = { ...DEFAULT_PRICING_SETTINGS, ...pricingConfig, pickup_minimum: microFlat };
+          setPricingSettings(prev => ({ ...prev, ...pricingConfig, pickup_minimum: microFlat }));
           try {
-            localStorage.setItem('etba3ly_pricing_settings', JSON.stringify({ ...DEFAULT_PRICING_SETTINGS, ...pricingConfig }));
+            localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(cleanedPricing));
           } catch {}
         } else if (
           configLoaded &&
           !hasSiteConfigPricingCol &&
           supabase &&
-          !materialsDirtyRef.current &&
+          !isEditingOrSaving() &&
           isOptionalTableAvailable('pricing_settings')
         ) {
           try {
             const { data: sData, error: sError, status: sStatus } = await supabase.from('pricing_settings').select('*').limit(1).maybeSingle();
             markOptionalTableResult('pricing_settings', { error: sError, status: sStatus });
             if (isMounted && sData) {
-              setPricingSettings(prev => ({ ...prev, ...sData }));
-              localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(sData));
+              const microFlat = Number(sData.micro_order_flat_price ?? DEFAULT_PRICING_SETTINGS.micro_order_flat_price) || 50;
+              const cleanedLegacy = { ...sData, pickup_minimum: microFlat };
+              setPricingSettings(prev => ({ ...prev, ...cleanedLegacy }));
+              localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(cleanedLegacy));
             }
           } catch {
             // Optional legacy pricing_settings table may not exist
           }
         }
 
-        if (config && (config.materials || config.why_text) && !materialsDirtyRef.current) {
+        if (config && (config.materials || config.why_text) && !isEditingOrSaving()) {
           const effectiveStudentRate = parseFloat(config?.price_per_gram) || 3.5;
           const mapped = parseFilamentCatalog(config.materials, config.why_text, effectiveStudentRate);
           if (isMounted && mapped && Object.keys(mapped).length > 0) {
@@ -1229,49 +1253,75 @@ export default function AdminDashboard({
     }
   };
 
-  const handleAddFilament = (e) => {
+  const handleAddFilament = async (e) => {
     if (e) e.preventDefault();
-    const nameTrimmed = (newFilament.name || '').trim();
-    if (!nameTrimmed) {
+    const cleanName = sanitizeFilamentName(newFilament.name);
+    if (!cleanName) {
       addToast('Please enter a filament name', 'error');
       return;
     }
-    const key = nameTrimmed.toLowerCase().replace(/[^a-z0-9]/g, '_');
-    if (materials[key]) {
+    const sellingRate = Number(newFilament.selling_rate);
+    if (!Number.isFinite(sellingRate) || sellingRate <= 0) {
+      addToast('Please enter a selling rate greater than 0', 'error');
+      return;
+    }
+    const costVal = Number(newFilament.cost);
+    if (!Number.isFinite(costVal) || costVal < 0) {
+      addToast('Please enter a valid cost (0 or greater)', 'error');
+      return;
+    }
+    const key = makeFilamentKey(cleanName);
+    const currentMaterials = materialsRef.current || {};
+    const hasDuplicate =
+      Boolean(currentMaterials[key]) ||
+      Object.values(currentMaterials).some(
+        m => m && m.name && m.name.trim().toLowerCase() === cleanName.toLowerCase()
+      );
+    if (hasDuplicate) {
       addToast('A filament with this key or name already exists', 'error');
       return;
     }
     const updated = {
-      ...materials,
+      ...currentMaterials,
       [key]: {
-        name: nameTrimmed,
-        selling_rate: Number(newFilament.selling_rate) || 3.0,
-        cost: Number(newFilament.cost) || 0.66,
+        name: cleanName,
+        selling_rate: sellingRate,
+        cost: costVal,
         in_stock: true
       }
     };
     setMaterials(updated);
-    setNewFilament({ name: '', selling_rate: 3.0, cost: 0.66 });
+    setNewFilament({ name: '', selling_rate: 3.5, cost: 0.66 });
     setIsAddFilamentOpen(false);
     markPricingDirty();
-    addToast(`Added ${nameTrimmed}. Click Save Filament Prices to publish live.`, 'info');
+    await handleSaveFinancials(null, updated, {
+      toastMessage: `Added "${cleanName}" and published live`
+    });
   };
 
-  const handleDeleteFilament = (key, matName) => {
+  const handleDeleteFilament = async (key, matName) => {
+    const currentMaterials = materialsRef.current || {};
+    if (Object.keys(currentMaterials).length <= 1) {
+      addToast('Must keep at least one active filament', 'error');
+      return;
+    }
     if (!window.confirm(`Permanently delete filament "${matName}" from workshop and ordering website?`)) return;
-    const updated = { ...materials };
+    const updated = { ...currentMaterials };
     delete updated[key];
     setMaterials(updated);
     markPricingDirty();
-    addToast(`Deleted ${matName}. Click Save Filament Prices to publish live.`, 'info');
+    await handleSaveFinancials(null, updated, {
+      toastMessage: `Deleted "${matName}" from workshop and website`
+    });
   };
 
-  const handleToggleFilamentStock = (key) => {
-    const current = materials[key];
+  const handleToggleFilamentStock = async (key) => {
+    const currentMaterials = materialsRef.current || {};
+    const current = currentMaterials[key];
     if (!current) return;
     const nextStock = current.in_stock === false ? true : false;
     const updated = {
-      ...materials,
+      ...currentMaterials,
       [key]: {
         ...current,
         in_stock: nextStock
@@ -1279,7 +1329,9 @@ export default function AdminDashboard({
     };
     setMaterials(updated);
     markPricingDirty();
-    addToast(`${current.name} marked as ${nextStock ? 'In Stock' : 'Restocking Soon'}. Click Save Filament Prices to publish.`, 'info');
+    await handleSaveFinancials(null, updated, {
+      toastMessage: `${current.name} marked as ${nextStock ? 'In Stock' : 'Restocking Soon'}`
+    });
   };
 
   const handleAddColor = (e) => {
@@ -1312,30 +1364,52 @@ export default function AdminDashboard({
     addToast(`Removed ${colorToDelete}. Click Save Parameters to publish live.`, 'info');
   };
 
-  const handleSaveFinancials = async (e, overrideMaterials = null) => {
+  const handleSaveFinancials = async (e, overrideMaterials = null, options = {}) => {
     if (e) e.preventDefault();
+    const seq = ++saveSeqRef.current;
     setSavingSettings(true);
     try {
-      const nextMaterials = overrideMaterials || materials;
-      localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(pricingSettings));
+      const rawMaterials = overrideMaterials || materialsRef.current || {};
+      const nextMaterials = {};
+      Object.entries(rawMaterials).forEach(([k, mat]) => {
+        if (!mat || typeof mat !== 'object') return;
+        const fallbackName = savedMaterialsRef.current?.[k]?.name || k;
+        const cleanName = sanitizeFilamentName(mat.name) || sanitizeFilamentName(fallbackName) || k;
+        const parsedRate = Number(mat.selling_rate);
+        const fallbackRate = Number(savedMaterialsRef.current?.[k]?.selling_rate);
+        const safeRate = Number.isFinite(parsedRate) && parsedRate > 0
+          ? parsedRate
+          : (Number.isFinite(fallbackRate) && fallbackRate > 0 ? fallbackRate : 3.5);
+        const parsedCost = Number(mat.cost);
+        const safeCost = Number.isFinite(parsedCost) && parsedCost >= 0 ? parsedCost : 0.66;
+        nextMaterials[k] = {
+          name: cleanName,
+          selling_rate: safeRate,
+          cost: safeCost,
+          in_stock: mat.in_stock !== false
+        };
+      });
+
+      const microFlat = Number(pricingSettings.micro_order_flat_price ?? DEFAULT_PRICING_SETTINGS.micro_order_flat_price) || 50;
+      const cleanedPricingSettings = {
+        ...pricingSettings,
+        pickup_minimum: microFlat
+      };
+
+      localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(cleanedPricingSettings));
       localStorage.setItem('etba3ly_material_rates', JSON.stringify(nextMaterials));
 
       const materialsString = serializeFilamentCatalog(nextMaterials);
       const colorsString = colorsList.join(', ');
-      const activeStudentRate =
-        Number(nextMaterials.pla?.selling_rate) > 0
-          ? Number(nextMaterials.pla.selling_rate)
-          : (parseFloat(cmsData.price_per_gram) || 3.5);
 
       const res = await saveSiteConfigPatch(
         supabase,
         config,
         {
           materials: materialsString,
-          colors: colorsString,
-          price_per_gram: activeStudentRate
+          colors: colorsString
         },
-        { pricingConfig: pricingSettings }
+        { pricingConfig: cleanedPricingSettings }
       );
 
       const hasSiteConfigPricingCol = Boolean(config && Object.prototype.hasOwnProperty.call(config, 'pricing_config'));
@@ -1345,7 +1419,7 @@ export default function AdminDashboard({
           try {
             const { error: psError, status: psStatus } = await supabase.from('pricing_settings').upsert({
               id: 'default',
-              ...pricingSettings,
+              ...cleanedPricingSettings,
               updated_at: new Date().toISOString()
             });
             markOptionalTableResult('pricing_settings', { error: psError, status: psStatus });
@@ -1371,23 +1445,31 @@ export default function AdminDashboard({
       }
 
       setConfig(res.config);
-      setCmsData(prev => ({ ...prev, price_per_gram: activeStudentRate }));
-      setMaterials(nextMaterials);
+      setPricingSettings(cleanedPricingSettings);
+      if (seq === saveSeqRef.current) {
+        setMaterials(nextMaterials);
+        propSetMaterials?.(nextMaterials);
+      }
 
       if (!res.ok) {
         addToast(res.error || 'Failed to save pricing to cloud database.', 'error');
         return;
       }
 
-      savedMaterialsRef.current = nextMaterials;
-      materialsDirtyRef.current = false;
-      setIsPricingDirty(false);
-      addToast('Filaments, colors & pricing saved live', 'success');
+      if (seq === saveSeqRef.current) {
+        savedMaterialsRef.current = nextMaterials;
+        materialsDirtyRef.current = false;
+        setIsPricingDirty(false);
+      }
+      addToast(options?.toastMessage || 'Filaments, colors & pricing saved live', 'success');
     } catch (err) {
       console.error('Error saving pricing:', err);
       addToast('Failed to save pricing: ' + (err.message || err), 'error');
     } finally {
-      setSavingSettings(false);
+      completedSaveSeqRef.current = Math.max(completedSaveSeqRef.current, seq);
+      if (seq === saveSeqRef.current) {
+        setSavingSettings(false);
+      }
     }
   };
 
@@ -1563,9 +1645,7 @@ export default function AdminDashboard({
       const h = getOrderPrintHours(o);
       const rev = Number(o.totalprice) || 0;
 
-      const matKey = normalizeMaterialKey(o.material);
-      const directMat = Object.values(materials).find(m => m && m.name && m.name.toLowerCase() === String(o.material || '').toLowerCase().trim());
-      const matCostRate = directMat?.cost || materials[matKey]?.cost || 0.66;
+      const matCostRate = resolveMaterialRateEntry(materials, o.material || 'pla').cost;
       const materialCost = w * matCostRate;
       const directCost = materialCost;
 
@@ -1671,9 +1751,7 @@ export default function AdminDashboard({
       const rev = Number(o.totalprice) || 0;
       const printer = getPrinterFromNotes(o.notes);
 
-      const matKey = normalizeMaterialKey(o.material);
-      const directMat = Object.values(materials).find(m => m && m.name && m.name.toLowerCase() === String(o.material || '').toLowerCase().trim());
-      const matCostRate = directMat?.cost || materials[matKey]?.cost || 0.66;
+      const matCostRate = resolveMaterialRateEntry(materials, o.material || 'pla').cost;
       const directCost = w * matCostRate;
 
       // Match current week
@@ -3217,15 +3295,20 @@ export default function AdminDashboard({
                   </div>
 
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
+                    <label htmlFor="cms-student-rate" style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
                       Student Rate (EGP/gram)
                     </label>
                     <MathNumberInput
+                      id="cms-student-rate"
+                      name="price_per_gram"
                       precision={3}
                       value={cmsData.price_per_gram}
                       onValueChange={val => setCmsData({ ...cmsData, price_per_gram: val })}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
+                    <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
+                      Headline rate displayed on the homepage (independent from individual filament prices).
+                    </div>
                   </div>
                 </div>
 
@@ -3287,10 +3370,12 @@ export default function AdminDashboard({
 
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16 }}>
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
+                    <label htmlFor="pricing-micro-threshold" style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
                       Micro-Order Threshold (Grams)
                     </label>
                     <MathNumberInput
+                      id="pricing-micro-threshold"
+                      name="micro_order_weight_threshold"
                       precision={2}
                       value={pricingSettings.micro_order_weight_threshold ?? 17}
                       onValueChange={val => {
@@ -3305,46 +3390,33 @@ export default function AdminDashboard({
                   </div>
 
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
+                    <label htmlFor="pricing-micro-flat" style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
                       Micro-Order Flat Price (EGP)
                     </label>
                     <MathNumberInput
+                      id="pricing-micro-flat"
+                      name="micro_order_flat_price"
                       precision={2}
                       value={pricingSettings.micro_order_flat_price ?? 50}
                       onValueChange={val => {
                         markPricingDirty();
-                        setPricingSettings({ ...pricingSettings, micro_order_flat_price: val ?? 50 });
+                        const nextFlat = val ?? 50;
+                        setPricingSettings({ ...pricingSettings, micro_order_flat_price: nextFlat, pickup_minimum: nextFlat });
                       }}
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
-                      Fixed flat rate applied for prints under threshold.
+                      Fixed flat minimum applied for prints under the threshold.
                     </div>
                   </div>
 
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
-                      Campus Pickup Minimum (EGP)
-                    </label>
-                    <MathNumberInput
-                      precision={2}
-                      value={pricingSettings.pickup_minimum}
-                      onValueChange={val => {
-                        markPricingDirty();
-                        setPricingSettings({ ...pricingSettings, pickup_minimum: val });
-                      }}
-                      style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
-                    />
-                    <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
-                      Baseline minimum for on-campus student pickup.
-                    </div>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
+                    <label htmlFor="pricing-shipping-min" style={{ display: 'block', fontSize: 11, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 6 }}>
                       Shipping Minimum (EGP)
                     </label>
                     <MathNumberInput
+                      id="pricing-shipping-min"
+                      name="shipping_minimum"
                       precision={2}
                       value={pricingSettings.shipping_minimum}
                       onValueChange={val => {
@@ -3354,7 +3426,7 @@ export default function AdminDashboard({
                       style={{ width: '100%', padding: '7px 10px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                     />
                     <div style={{ fontSize: 11, color: theme.textTertiary, marginTop: 4 }}>
-                      Courier shipping minimum order total.
+                      Minimum subtotal for Nationwide Shipping quotes in Quick Add &amp; Recalculate.
                     </div>
                   </div>
                 </div>
@@ -3380,11 +3452,12 @@ export default function AdminDashboard({
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: 11, color: theme.textSecondary }}>Changes save automatically on Enter/blur or via Save Filament Prices.</div>
+                      <div style={{ fontSize: 11, color: theme.textSecondary }}>Adds, deletes, stock toggles, and edits save automatically on Enter/blur or via Save Filament Prices.</div>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <button
                         type="button"
+                        aria-expanded={isAddFilamentOpen}
                         onClick={() => setIsAddFilamentOpen(!isAddFilamentOpen)}
                         style={{
                           padding: '5px 12px',
@@ -3432,24 +3505,36 @@ export default function AdminDashboard({
                       alignItems: 'flex-end'
                     }}>
                       <div style={{ flex: 1, minWidth: 120 }}>
-                        <label style={{ display: 'block', fontSize: 10, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
+                        <label htmlFor="new-filament-name" style={{ display: 'block', fontSize: 10, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                           Filament Name
                         </label>
                         <input
+                          id="new-filament-name"
+                          name="new_filament_name"
                           type="text"
                           placeholder="e.g. ASA, Silk Gold"
                           value={newFilament.name}
                           onChange={e => setNewFilament({ ...newFilament, name: e.target.value })}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter' && !e.nativeEvent?.isComposing) {
+                              e.preventDefault();
+                              handleAddFilament();
+                            }
+                          }}
                           style={{ width: '100%', padding: '6px 10px', borderRadius: 6, background: theme.surface, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                         />
                       </div>
 
                       <div style={{ width: 110 }}>
-                        <label style={{ display: 'block', fontSize: 10, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
+                        <label htmlFor="new-filament-rate" style={{ display: 'block', fontSize: 10, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                           Selling (EGP/g)
                         </label>
                         <MathNumberInput
+                          id="new-filament-rate"
+                          name="new_filament_rate"
                           precision={3}
+                          min={0.01}
+                          commitOnEnter={true}
                           value={newFilament.selling_rate}
                           onValueChange={val => setNewFilament({ ...newFilament, selling_rate: val })}
                           style={{ width: '100%', padding: '6px 10px', borderRadius: 6, background: theme.surface, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
@@ -3457,11 +3542,15 @@ export default function AdminDashboard({
                       </div>
 
                       <div style={{ width: 110 }}>
-                        <label style={{ display: 'block', fontSize: 10, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
+                        <label htmlFor="new-filament-cost" style={{ display: 'block', fontSize: 10, fontWeight: 600, color: theme.textSecondary, textTransform: 'uppercase', marginBottom: 4 }}>
                           Cost (EGP/g)
                         </label>
                         <MathNumberInput
+                          id="new-filament-cost"
+                          name="new_filament_cost"
                           precision={3}
+                          min={0}
+                          commitOnEnter={true}
                           value={newFilament.cost}
                           onValueChange={val => setNewFilament({ ...newFilament, cost: val })}
                           style={{ width: '100%', padding: '6px 10px', borderRadius: 6, background: theme.surface, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
@@ -3506,30 +3595,89 @@ export default function AdminDashboard({
                             <td style={{ padding: '8px 10px' }}>
                               <input
                                 type="text"
-                                value={data.name || key}
+                                aria-label={`Filament name for ${data.name || key}`}
+                                value={data.name ?? ''}
                                 onChange={e => {
+                                  const nextName = e.target.value;
                                   markPricingDirty();
-                                  setMaterials({ ...materials, [key]: { ...data, name: e.target.value } });
+                                  setMaterials(prev => ({ ...prev, [key]: { ...(prev[key] || data), name: nextName } }));
+                                }}
+                                onKeyDown={e => {
+                                  if (e.key === 'Enter' && !e.nativeEvent?.isComposing) {
+                                    e.preventDefault();
+                                    e.currentTarget.blur();
+                                  }
+                                }}
+                                onBlur={e => {
+                                  const rawVal = e.target.value;
+                                  const cleanName = sanitizeFilamentName(rawVal);
+                                  const prevSavedName = savedMaterialsRef.current?.[key]?.name || key;
+                                  const currentMap = materialsRef.current || {};
+
+                                  if (!cleanName) {
+                                    setMaterials(prev => ({ ...prev, [key]: { ...(prev[key] || data), name: prevSavedName } }));
+                                    addToast('Filament name cannot be empty', 'error');
+                                    return;
+                                  }
+
+                                  const newKey = makeFilamentKey(cleanName);
+                                  const collides = Object.entries(currentMap).some(
+                                    ([otherKey, other]) =>
+                                      otherKey !== key &&
+                                      (otherKey === newKey || (other?.name && other.name.trim().toLowerCase() === cleanName.toLowerCase()))
+                                  );
+                                  if (collides) {
+                                    setMaterials(prev => ({ ...prev, [key]: { ...(prev[key] || data), name: prevSavedName } }));
+                                    addToast('A filament with this key or name already exists', 'error');
+                                    return;
+                                  }
+
+                                  if (cleanName !== prevSavedName || newKey !== key || rawVal !== cleanName) {
+                                    const rebuilt = {};
+                                    Object.entries(currentMap).forEach(([k, v]) => {
+                                      if (k === key) {
+                                        rebuilt[newKey] = { ...v, name: cleanName };
+                                      } else {
+                                        rebuilt[k] = v;
+                                      }
+                                    });
+                                    setMaterials(rebuilt);
+                                    if (cleanName !== prevSavedName || newKey !== key) {
+                                      handleSaveFinancials(null, rebuilt, {
+                                        toastMessage: `Renamed filament to "${cleanName}"`
+                                      });
+                                    }
+                                  }
                                 }}
                                 style={{ width: 140, padding: '4px 8px', borderRadius: 6, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 12 }}
                               />
                             </td>
                             <td style={{ padding: '8px 10px' }}>
                               <MathNumberInput
+                                aria-label={`Selling rate for ${data.name || key}`}
                                 precision={3}
+                                min={0.01}
+                                commitOnEnter={true}
+                                revertOnInvalid={true}
                                 showPreviewBadge={false}
                                 value={data.selling_rate}
+                                onInvalid={msg => addToast(msg || 'Selling rate must be greater than 0', 'error')}
                                 onValueChange={val => {
                                   markPricingDirty();
-                                  setMaterials({ ...materials, [key]: { ...data, selling_rate: val } });
-                                  if (key === 'pla' && Number(val) > 0) {
-                                    setCmsData(prev => ({ ...prev, price_per_gram: val }));
-                                  }
+                                  setMaterials(prev => ({ ...prev, [key]: { ...(prev[key] || data), selling_rate: val } }));
                                 }}
                                 onCommit={val => {
+                                  const numVal = Number(val);
+                                  if (!Number.isFinite(numVal) || numVal <= 0) {
+                                    const prevSaved = Number(savedMaterialsRef.current?.[key]?.selling_rate) || 3.5;
+                                    setMaterials(prev => ({ ...prev, [key]: { ...(prev[key] || data), selling_rate: prevSaved } }));
+                                    addToast('Selling rate must be greater than 0', 'error');
+                                    return;
+                                  }
                                   const prevSaved = Number(savedMaterialsRef.current?.[key]?.selling_rate);
-                                  if (Number(val) !== prevSaved) {
-                                    const updated = { ...materials, [key]: { ...data, selling_rate: val } };
+                                  if (numVal !== prevSaved) {
+                                    const latest = materialsRef.current || {};
+                                    const updated = { ...latest, [key]: { ...(latest[key] || data), selling_rate: numVal } };
                                     handleSaveFinancials(null, updated);
                                   }
                                 }}
@@ -3538,17 +3686,24 @@ export default function AdminDashboard({
                             </td>
                             <td style={{ padding: '8px 10px' }}>
                               <MathNumberInput
+                                aria-label={`Cost for ${data.name || key}`}
                                 precision={3}
+                                min={0}
+                                commitOnEnter={true}
+                                revertOnInvalid={true}
                                 showPreviewBadge={false}
                                 value={data.cost}
+                                onInvalid={msg => addToast(msg || 'Cost must be 0 or greater', 'error')}
                                 onValueChange={val => {
                                   markPricingDirty();
-                                  setMaterials({ ...materials, [key]: { ...data, cost: val } });
+                                  setMaterials(prev => ({ ...prev, [key]: { ...(prev[key] || data), cost: val } }));
                                 }}
                                 onCommit={val => {
+                                  const numVal = Number(val);
                                   const prevSaved = Number(savedMaterialsRef.current?.[key]?.cost);
-                                  if (Number(val) !== prevSaved) {
-                                    const updated = { ...materials, [key]: { ...data, cost: val } };
+                                  if (Number.isFinite(numVal) && numVal >= 0 && numVal !== prevSaved) {
+                                    const latest = materialsRef.current || {};
+                                    const updated = { ...latest, [key]: { ...(latest[key] || data), cost: numVal } };
                                     handleSaveFinancials(null, updated);
                                   }
                                 }}
@@ -4929,6 +5084,9 @@ export default function AdminDashboard({
                   {Object.entries(materials).map(([k, d]) => (
                     <option key={k} value={d.name || k}>{d.name || k}</option>
                   ))}
+                  {quickOrder.material && !Object.values(materials).some(m => m && m.name && m.name.toLowerCase() === String(quickOrder.material).toLowerCase()) && (
+                    <option value={quickOrder.material}>{quickOrder.material}</option>
+                  )}
                 </select>
               </div>
 
