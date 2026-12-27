@@ -3,7 +3,12 @@ import {
   calculateOrderQuote,
   DEFAULT_PRICING_SETTINGS,
   DEFAULT_MATERIAL_RATES,
-  normalizeMaterialKey
+  makeFilamentKey,
+  normalizeMaterialKey,
+  resolveMaterialRateEntry,
+  sanitizeFilamentName,
+  parseFilamentCatalog,
+  serializeFilamentCatalog
 } from '../src/utils/pricingEngine.js';
 import {
   getCleanCustomerNotes,
@@ -342,6 +347,96 @@ console.log('Running Comprehensive Unit & Regression Tests...\n');
   assert.ok(cleared.includes('[PRINTER:CC Abdalla]'), 'System tags must remain intact when note is cleared');
 
   console.log('[PASS] Customer Notes: Extraction and tag-preserving updates verified');
+}
+
+// 9. Filament Catalog Keying, Persistence & Pickup Minimum Regression Tests
+{
+  const names = [
+    'PLA', 'PLA+', 'PLA Pro', 'Elegoo PLA', 'Hyper PLA',
+    'PETG', 'PETG HF', 'PETG-CF',
+    'TPU', 'TPU 95A',
+    'ABS', 'ABS+',
+    'Carbon Fiber', 'ASA+'
+  ];
+  const keys = names.map(makeFilamentKey);
+  assert.strictEqual(new Set(keys).size, names.length, 'Every distinct filament variant must produce a unique key');
+  assert.strictEqual(makeFilamentKey('PLA Pro'), 'pla_pro');
+  assert.strictEqual(makeFilamentKey('PETG HF'), 'petg_hf');
+  assert.strictEqual(makeFilamentKey('ABS+'), 'abs_plus');
+  assert.strictEqual(makeFilamentKey('PLA+ 2.0'), 'pla_plus_2_0');
+
+  // Round-trip serialization & parsing must preserve variants and stock status without collisions
+  const catalog = {
+    pla: { name: 'PLA', selling_rate: 3.5, cost: 0.66, in_stock: true },
+    pla_pro: { name: 'PLA Pro', selling_rate: 5.0, cost: 0.95, in_stock: true },
+    petg: { name: 'PETG', selling_rate: 4.0, cost: 0.78, in_stock: true },
+    petg_hf: { name: 'PETG HF', selling_rate: 4.75, cost: 0.92, in_stock: true },
+    tpu: { name: 'TPU', selling_rate: 4.5, cost: 0.95, in_stock: false },
+    tpu_95a: { name: 'TPU 95A', selling_rate: 5.25, cost: 1.1, in_stock: true },
+    abs_plus: { name: 'ABS+', selling_rate: 4.25, cost: 0.85, in_stock: true }
+  };
+  const serialized = serializeFilamentCatalog(catalog);
+  const parsed = parseFilamentCatalog(serialized, '', 9.9);
+  assert.strictEqual(Object.keys(parsed).length, 7, 'All 7 filaments must survive serialize/parse round-trip');
+  assert.strictEqual(parsed.pla.selling_rate, 3.5);
+  assert.strictEqual(parsed.pla_pro.name, 'PLA Pro');
+  assert.strictEqual(parsed.pla_pro.selling_rate, 5.0);
+  assert.strictEqual(parsed.petg.selling_rate, 4.0);
+  assert.strictEqual(parsed.petg_hf.selling_rate, 4.75);
+  assert.strictEqual(parsed.tpu.in_stock, false);
+  assert.strictEqual(parsed.tpu_95a.in_stock, true);
+  assert.strictEqual(parsed.tpu_95a.selling_rate, 5.25);
+
+  // Inline [rate:...] tags in site_config.materials must take precedence over stale <!--RATES_CATALOG:...--> in why_text
+  const staleWhy = 'Workshop copy <!--RATES_CATALOG:{"pla":{"name":"PLA","selling_rate":1.8,"cost":0.65,"in_stock":true}}-->';
+  const freshMaterials = 'PLA [rate:3.50] [cost:0.66], PLA Pro [rate:5.00] [cost:0.95]';
+  const precedenceParsed = parseFilamentCatalog(freshMaterials, staleWhy, 2.0);
+  assert.strictEqual(precedenceParsed.pla.selling_rate, 3.5);
+  assert.strictEqual(precedenceParsed.pla_pro.selling_rate, 5.0);
+
+  // Sanitization prevents commas and brackets from splitting filament names
+  const messyCatalog = {
+    silk_gold: { name: 'Silk Gold, Matte [v2]', selling_rate: 6.0, cost: 1.2, in_stock: true }
+  };
+  const messySerialized = serializeFilamentCatalog(messyCatalog);
+  const messyParsed = parseFilamentCatalog(messySerialized, '', 3.5);
+  assert.strictEqual(Object.keys(messyParsed).length, 1, 'Sanitized name must remain a single catalog entry');
+  assert.strictEqual(Object.values(messyParsed)[0].name, sanitizeFilamentName('Silk Gold, Matte [v2]'));
+  assert.strictEqual(Object.values(messyParsed)[0].selling_rate, 6.0);
+
+  // Rate resolution must resolve variants to their own entry without collapsing into base families
+  assert.strictEqual(resolveMaterialRateEntry(parsed, 'PLA Pro', 3.5).selling_rate, 5.0);
+  assert.strictEqual(resolveMaterialRateEntry(parsed, 'PLA', 3.5).selling_rate, 3.5);
+  assert.strictEqual(resolveMaterialRateEntry(parsed, 'PETG HF', 3.5).selling_rate, 4.75);
+  assert.strictEqual(resolveMaterialRateEntry(parsed, 'ABS+', 3.5).selling_rate, 4.25);
+
+  // Legacy pickup_minimum: 75 in customSettings must never inflate pickup orders above 50 EGP micro flat floor
+  const stalePickupQuote = calculateOrderQuote({
+    items: [{ weightGrams: 20, printHours: 0.7, materialKey: 'PLA' }],
+    deliveryMode: 'pickup',
+    customMaterials: parsed,
+    customSettings: { pickup_minimum: 75, micro_order_weight_threshold: 17, micro_order_flat_price: 50, shipping_minimum: 150 }
+  });
+  assert.strictEqual(stalePickupQuote.manufacturingSubtotal, 70, '20g PLA pickup must ignore stale pickup_minimum 75 and bill 70 EGP');
+
+  const microQuoteStale = calculateOrderQuote({
+    items: [{ weightGrams: 10, printHours: 0.3, materialKey: 'PLA' }],
+    deliveryMode: 'pickup',
+    customMaterials: parsed,
+    customSettings: { pickup_minimum: 75, micro_order_weight_threshold: 17, micro_order_flat_price: 50, shipping_minimum: 150 }
+  });
+  assert.strictEqual(microQuoteStale.manufacturingSubtotal, 50, '10g PLA micro pickup must bill 50 EGP flat rate');
+
+  const shippingQuoteStale = calculateOrderQuote({
+    items: [{ weightGrams: 20, printHours: 0.7, materialKey: 'PLA' }],
+    deliveryMode: 'shipping',
+    shippingZoneKey: 'alexandria',
+    customMaterials: parsed,
+    customSettings: { pickup_minimum: 75, micro_order_weight_threshold: 17, micro_order_flat_price: 50, shipping_minimum: 150 }
+  });
+  assert.strictEqual(shippingQuoteStale.manufacturingSubtotal, 150, 'Shipping orders must still respect shipping_minimum 150 EGP');
+
+  console.log('[PASS] Filament Catalog & Pricing: Keying, round-trip, precedence, sanitization, resolution, and pickup floor verified');
 }
 
 console.log('\nALL UNIT AND REGRESSION TESTS COMPLETED SUCCESSFULLY.');

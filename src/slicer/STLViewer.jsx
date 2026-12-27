@@ -6,7 +6,6 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { parseModelArrayBuffer } from './modelLoader.js';
 import {
-  PRINTER_PROFILES,
   autoOrientForPrinting,
   rotateModelOnBed,
   estimatePrintMetrics,
@@ -41,6 +40,7 @@ const STLViewer = forwardRef(function STLViewer({
   infillPercent = 20,
   materialKey = 'pla',
   pricePerGram = 3.5,
+  pricingSettings = null,
   layerHeight = 0.20,
   nozzleSize = 0.40,
   enableSupports = true,
@@ -295,13 +295,14 @@ const STLViewer = forwardRef(function STLViewer({
     }
   }, [color]);
 
-  // Re-estimate metrics when infill, material, pricePerGram, layerHeight, nozzleSize, or enableSupports changes
+  // Re-estimate metrics when infill, material, pricePerGram, pricingSettings, layerHeight, nozzleSize, or enableSupports changes
   useEffect(() => {
     if (!geometryRef.current) return;
     const est = estimatePrintMetrics(geometryRef.current, {
       infillPercent,
       materialKey,
       pricePerGram,
+      ...(pricingSettings ? { pricingSettings } : {}),
       layerHeight,
       nozzleSize: nozzleSize || (layerHeight <= 0.10 ? 0.20 : 0.40),
       enableSupports,
@@ -309,7 +310,7 @@ const STLViewer = forwardRef(function STLViewer({
     });
     setLiveMetrics(est);
     if (onMetricsChange) onMetricsChange(est);
-  }, [infillPercent, materialKey, pricePerGram, layerHeight, nozzleSize, enableSupports, printerId]);
+  }, [infillPercent, materialKey, pricePerGram, pricingSettings?.micro_order_weight_threshold, pricingSettings?.micro_order_flat_price, layerHeight, nozzleSize, enableSupports, printerId]);
 
   function disposeGroupResources(group) {
     if (!group) return;
@@ -385,6 +386,7 @@ const STLViewer = forwardRef(function STLViewer({
       infillPercent,
       materialKey,
       pricePerGram,
+      ...(pricingSettings ? { pricingSettings } : {}),
       layerHeight,
       nozzleSize: nozzleSize || (layerHeight <= 0.10 ? 0.20 : 0.40),
       enableSupports,
@@ -408,6 +410,7 @@ const STLViewer = forwardRef(function STLViewer({
           infillPercent,
           materialKey,
           pricePerGram,
+          ...(pricingSettings ? { pricingSettings } : {}),
           layerHeight,
           nozzleSize: nozzleSize || (layerHeight <= 0.10 ? 0.20 : 0.40),
           enableSupports,
@@ -550,6 +553,7 @@ const STLViewer = forwardRef(function STLViewer({
     const calculated = estimatePrintMetrics(geo, {
       materialKey,
       pricePerGram,
+      ...(pricingSettings ? { pricingSettings } : {}),
       infillPercent,
       layerHeight,
       nozzleSize: nozzleSize || (layerHeight <= 0.10 ? 0.20 : 0.40),

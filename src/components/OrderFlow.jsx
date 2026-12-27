@@ -1,32 +1,32 @@
 import React, { useState, useRef, useEffect } from "react";
 import STLViewer from "../slicer/STLViewer.jsx";
-import { SERVICE_TIERS } from "./ServiceTierSelector.jsx";
 import { buildWhatsAppUrl } from "../utils/whatsapp.js";
+import { parseFilamentCatalog } from "../utils/pricingEngine.js";
 
 const QUALITY_OPTIONS = [
   {
     id: "economy",
     title: "Fast",
     subtitle: "Quicker & budget",
-    layerHeight: SERVICE_TIERS.economy.layerHeight,
-    infill: SERVICE_TIERS.economy.infill,
-    nozzle: SERVICE_TIERS.economy.nozzle
+    layerHeight: 0.28,
+    infill: 15,
+    nozzle: 0.40
   },
   {
     id: "standard",
     title: "Standard",
     subtitle: "Balanced finish",
-    layerHeight: SERVICE_TIERS.standard.layerHeight,
-    infill: SERVICE_TIERS.standard.infill,
-    nozzle: SERVICE_TIERS.standard.nozzle
+    layerHeight: 0.20,
+    infill: 20,
+    nozzle: 0.40
   },
   {
     id: "professional",
     title: "Fine",
     subtitle: "Smooth detail",
-    layerHeight: SERVICE_TIERS.professional.layerHeight,
-    infill: SERVICE_TIERS.professional.infill,
-    nozzle: SERVICE_TIERS.professional.nozzle
+    layerHeight: 0.12,
+    infill: 25,
+    nozzle: 0.40
   }
 ];
 
@@ -236,29 +236,20 @@ export default function OrderFlow({
         inStock: m.in_stock !== false
       }));
     }
-    if (config.materials) {
-      return config.materials
-        .split(",")
-        .map((raw) => {
-          const s = raw.trim();
-          const isRestocking = s.toLowerCase().includes("[restocking]");
-          const cleanName = s
-            .replace(/\[restocking\]/gi, "")
-            .replace(/\[rate:[\d.]+\]/gi, "")
-            .replace(/\[cost:[\d.]+\]/gi, "")
-            .trim();
-          if (!cleanName) return null;
-          return {
-            key: cleanName.toLowerCase().replace(/[^a-z0-9]/g, "_"),
-            name: cleanName,
-            rate: Number(config.price_per_gram) || 3.5,
-            inStock: !isRestocking
-          };
-        })
-        .filter(Boolean);
+    if (config.materials || config.why_text) {
+      const parsed = parseFilamentCatalog(config.materials, config.why_text, Number(config.price_per_gram) || 3.5);
+      const entries = Object.entries(parsed);
+      if (entries.length > 0) {
+        return entries.map(([key, m]) => ({
+          key,
+          name: m.name,
+          rate: Number(m.selling_rate) || Number(config.price_per_gram) || 3.5,
+          inStock: m.in_stock !== false
+        }));
+      }
     }
-    return [{ key: "pla", name: "PLA", rate: 3.5, inStock: true }];
-  }, [materialRates, config.materials, config.price_per_gram]);
+    return [{ key: "pla", name: "PLA", rate: Number(config.price_per_gram) || 3.5, inStock: true }];
+  }, [materialRates, config.materials, config.why_text, config.price_per_gram]);
 
   const availableColors = React.useMemo(() => {
     return (config.colors || "White, Black, Silver, Red")
@@ -726,7 +717,7 @@ export default function OrderFlow({
                   >
                     {availableMaterials.map((mat) => (
                       <option key={mat.key} value={mat.name} disabled={!mat.inStock}>
-                        {mat.name}{mat.inStock ? ` (${Number(mat.rate.toFixed(2))} EGP/g)` : " (Restocking soon)"}
+                        {mat.name}{mat.inStock ? ` (${Number(mat.rate.toFixed(3))} EGP/g)` : " (Restocking soon)"}
                       </option>
                     ))}
                   </select>
@@ -1474,6 +1465,10 @@ export default function OrderFlow({
                 enableSupports={enableSupports}
                 materialKey={newOrder.material || "pla"}
                 pricePerGram={orderSummary.activeRate}
+                pricingSettings={{
+                  micro_order_weight_threshold: orderSummary.microThreshold,
+                  micro_order_flat_price: orderSummary.microFlatPrice
+                }}
                 showSlicerControls={true}
                 height="380px"
               />

@@ -78,6 +78,43 @@ export function getColorHex(colorName = "") {
 }
 
 /**
+ * Removes inline catalog tags and delimiter characters from a filament display name
+ * so serialization to site_config.materials never splits or corrupts an entry.
+ */
+export function sanitizeFilamentName(rawName = "") {
+  return String(rawName || "")
+    .replace(/\[restocking\]/gi, "")
+    .replace(/\[rate:[\d.]+\]/gi, "")
+    .replace(/\[cost:[\d.]+\]/gi, "")
+    .replace(/,/g, " ")
+    .replace(/\[/g, "(")
+    .replace(/\]/g, ")")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Generates a collision-free catalog key for a filament display name.
+ * Only exact canonical names map to standard keys; variants like "PLA Pro" or
+ * "PETG HF" keep distinct keys so they never overwrite base materials.
+ */
+export function makeFilamentKey(rawName = "") {
+  const clean = sanitizeFilamentName(rawName).toLowerCase();
+  if (!clean) return "filament";
+  if (clean === "pla") return "pla";
+  if (clean === "pla+" || clean === "pla plus" || clean === "pla_plus") return "pla_plus";
+  if (clean === "petg") return "petg";
+  if (clean === "abs") return "abs";
+  if (clean === "tpu") return "tpu";
+  if (clean === "carbon fiber" || clean === "carbon_fiber") return "carbon_fiber";
+
+  return clean
+    .replace(/\+/g, "_plus")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "") || "filament";
+}
+
+/**
  * Normalizes material keys from raw names (e.g. "Elegoo Rapid PLA+", "petg", "PLA")
  */
 export function normalizeMaterialKey(rawName) {
@@ -98,122 +135,181 @@ export function normalizeMaterialKey(rawName) {
 
 /**
  * Resolves a filament catalog entry and its selling rate from a material catalog
- * using exact name, raw key, slug, and normalized key fallbacks without clamping.
+ * using exact name, collision-free filament key, raw key, slug, and normalized key fallbacks without clamping.
  */
 export function resolveMaterialRateEntry(materialRates = {}, rawMaterial = "pla", fallbackRate = 3.5) {
   const safeFallback = Number(fallbackRate) > 0 ? Number(fallbackRate) : 3.5;
-  const cleanRaw = String(rawMaterial || "pla")
-    .replace(/\[restocking\]/gi, "")
-    .replace(/\[rate:[\d.]+\]/gi, "")
-    .replace(/\[cost:[\d.]+\]/gi, "")
-    .trim();
+  const cleanRaw = sanitizeFilamentName(rawMaterial || "pla");
   const lower = cleanRaw.toLowerCase();
+  const filamentKey = makeFilamentKey(cleanRaw || "pla");
   const slug = lower.replace(/[^a-z0-9]/g, "_");
+  const underscore = lower.replace(/\s+/g, "_");
   const normKey = normalizeMaterialKey(cleanRaw || "pla");
   const mats = materialRates && typeof materialRates === "object" ? materialRates : {};
 
-  const directByName = Object.values(mats).find(
-    (m) => m && m.name && m.name.toLowerCase().trim() === lower
+  const directMatch = Object.entries(mats).find(
+    ([, m]) => m && m.name && m.name.toLowerCase().trim() === lower
   );
-  const entry =
-    directByName ||
-    mats[lower] ||
-    mats[slug] ||
-    mats[lower.replace(/\s+/g, "_")] ||
-    mats[normKey] ||
-    DEFAULT_MATERIAL_RATES[normKey] ||
-    DEFAULT_MATERIAL_RATES.pla;
+
+  let matchedKey = null;
+  let entry = null;
+
+  if (directMatch) {
+    matchedKey = directMatch[0];
+    entry = directMatch[1];
+  } else if (mats[filamentKey]) {
+    matchedKey = filamentKey;
+    entry = mats[filamentKey];
+  } else if (mats[lower]) {
+    matchedKey = lower;
+    entry = mats[lower];
+  } else if (mats[slug]) {
+    matchedKey = slug;
+    entry = mats[slug];
+  } else if (mats[underscore]) {
+    matchedKey = underscore;
+    entry = mats[underscore];
+  } else if (mats[normKey]) {
+    matchedKey = normKey;
+    entry = mats[normKey];
+  } else if (DEFAULT_MATERIAL_RATES[filamentKey]) {
+    matchedKey = filamentKey;
+    entry = DEFAULT_MATERIAL_RATES[filamentKey];
+  } else if (DEFAULT_MATERIAL_RATES[normKey]) {
+    matchedKey = normKey;
+    entry = DEFAULT_MATERIAL_RATES[normKey];
+  } else {
+    matchedKey = "pla";
+    entry = DEFAULT_MATERIAL_RATES.pla;
+  }
 
   const rate = Number(entry?.selling_rate);
   const cost = Number(entry?.cost);
 
   return {
-    key: normKey,
+    key: matchedKey || filamentKey || normKey,
     entry,
     selling_rate: Number.isFinite(rate) && rate > 0 ? rate : safeFallback,
     cost: Number.isFinite(cost) && cost >= 0 ? cost : 0.66
   };
 }
 
+function normalizeCatalogMap(obj, fallbackRate = 3.5) {
+  const safeFallback = Number(fallbackRate) > 0 ? Number(fallbackRate) : 3.5;
+  const normalized = {};
+  if (!obj || typeof obj !== 'object') return normalized;
+
+  const entries = Array.isArray(obj)
+    ? obj.map((v, idx) => [v && v.name ? makeFilamentKey(v.name) : `filament_${idx + 1}`, v])
+    : Object.entries(obj);
+
+  entries.forEach(([k, v]) => {
+    if (!v || typeof v !== 'object') return;
+    const cleanName = sanitizeFilamentName(v.name || '');
+    if (!cleanName) return;
+    let sellingRate = Number(v.selling_rate);
+    if (!Number.isFinite(sellingRate) || sellingRate <= 0) {
+      sellingRate = safeFallback;
+    }
+    const costNum = Number(v.cost);
+    normalized[k] = {
+      name: cleanName,
+      selling_rate: sellingRate,
+      cost: Number.isFinite(costNum) && costNum >= 0 ? costNum : 0.66,
+      in_stock: v.in_stock !== false
+    };
+  });
+
+  return normalized;
+}
+
+function parseTaggedMaterialsString(rawMaterials, studentRate = 3.5) {
+  const names = String(rawMaterials || '').split(',').map(s => s.trim()).filter(Boolean);
+  const result = {};
+
+  names.forEach(rawName => {
+    const isRestocking = rawName.toLowerCase().includes('[restocking]');
+    const rateMatch = rawName.match(/\[rate:([\d.]+)\]/i);
+    const costMatch = rawName.match(/\[cost:([\d.]+)\]/i);
+    const cleanName = sanitizeFilamentName(rawName);
+    if (!cleanName) return;
+
+    const baseKey = makeFilamentKey(cleanName);
+    let key = baseKey;
+    let suffix = 2;
+    while (Object.prototype.hasOwnProperty.call(result, key)) {
+      key = `${baseKey}_${suffix}`;
+      suffix += 1;
+    }
+
+    const normKey = normalizeMaterialKey(cleanName);
+    const def = DEFAULT_MATERIAL_RATES[baseKey] || DEFAULT_MATERIAL_RATES[normKey] || DEFAULT_MATERIAL_RATES.pla;
+    const parsedRateRaw = rateMatch ? parseFloat(rateMatch[1]) : NaN;
+    const parsedRate = Number.isFinite(parsedRateRaw) && parsedRateRaw > 0
+      ? parsedRateRaw
+      : (def.selling_rate || studentRate || 3.5);
+    const parsedCostRaw = costMatch ? parseFloat(costMatch[1]) : NaN;
+    const parsedCost = Number.isFinite(parsedCostRaw) && parsedCostRaw >= 0
+      ? parsedCostRaw
+      : (def.cost || 0.66);
+
+    result[key] = {
+      name: cleanName,
+      selling_rate: parsedRate,
+      cost: parsedCost,
+      in_stock: !isRestocking
+    };
+  });
+
+  return result;
+}
+
 /**
  * Parses filaments and rates catalog from database config.
- * Supports HTML comment stash (<!--RATES_CATALOG:...-->), raw JSON, or comma-separated names.
+ * Inline-tagged site_config.materials takes precedence over legacy why_text comments.
  */
 export function parseFilamentCatalog(rawMaterials, rawWhyText = '', studentRate = 3.5) {
-  // 1. Try why_text comment stash
+  const hasRawStr = typeof rawMaterials === 'string' && rawMaterials.trim().length > 0;
+  const trimmedRaw = hasRawStr ? rawMaterials.trim() : '';
+
+  // 1. Prefer inline-tagged site_config.materials so stale <!--RATES_CATALOG:...--> cannot shadow newer edits
+  if (hasRawStr && /\[(?:rate|cost|restocking)[^\]]*\]/i.test(trimmedRaw)) {
+    const parsedTagged = parseTaggedMaterialsString(trimmedRaw, studentRate);
+    if (Object.keys(parsedTagged).length > 0) {
+      return parsedTagged;
+    }
+  }
+
+  // 2. Try rawMaterials as JSON
+  if (hasRawStr && (trimmedRaw.startsWith('{') || trimmedRaw.startsWith('['))) {
+    try {
+      const parsed = JSON.parse(trimmedRaw);
+      const normalized = normalizeCatalogMap(parsed, studentRate);
+      if (Object.keys(normalized).length > 0) {
+        return normalized;
+      }
+    } catch (e) {}
+  }
+
+  // 3. Try legacy why_text comment stash
   if (rawWhyText) {
     const match = rawWhyText.match(/<!--RATES_CATALOG:(.*?)-->/s);
     if (match) {
       try {
         const parsed = JSON.parse(match[1]);
-        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
-          const normalized = {};
-          Object.entries(parsed).forEach(([k, v]) => {
-            let sellingRate = Number(v.selling_rate);
-            if (!Number.isFinite(sellingRate) || sellingRate <= 0) {
-              sellingRate = Number(studentRate) || 3.5;
-            }
-            normalized[k] = {
-              name: v.name || k,
-              selling_rate: sellingRate,
-              cost: Number.isFinite(Number(v.cost)) ? Number(v.cost) : 0.66,
-              in_stock: v.in_stock !== false
-            };
-          });
+        const normalized = normalizeCatalogMap(parsed, studentRate);
+        if (Object.keys(normalized).length > 0) {
           return normalized;
         }
       } catch (e) {}
     }
   }
 
-  // 2. Try rawMaterials as JSON
-  if (rawMaterials && (rawMaterials.startsWith('{') || rawMaterials.startsWith('['))) {
-    try {
-      const parsed = JSON.parse(rawMaterials);
-      if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
-        return parsed;
-      }
-    } catch (e) {}
-  }
-
-  // 3. Parse comma-separated string like "PLA+, PETG, ABS, Carbon Fiber, TPU"
-  if (rawMaterials && typeof rawMaterials === 'string') {
-    const names = rawMaterials.split(',').map(s => s.trim()).filter(Boolean);
-    if (names.length > 0) {
-      const result = {};
-      names.forEach(rawName => {
-        const isRestocking = rawName.toLowerCase().includes('[restocking]');
-        const rateMatch = rawName.match(/\[rate:([\d.]+)\]/i);
-        const costMatch = rawName.match(/\[cost:([\d.]+)\]/i);
-        const cleanName = rawName
-          .replace(/\[restocking\]/gi, '')
-          .replace(/\[rate:[\d.]+\]/gi, '')
-          .replace(/\[cost:[\d.]+\]/gi, '')
-          .trim();
-        if (!cleanName) return;
-        const normKey = normalizeMaterialKey(cleanName);
-        const isStandard = ['pla', 'pla_plus', 'petg', 'abs', 'tpu', 'carbon_fiber'].includes(normKey);
-        const key = isStandard ? normKey : cleanName.toLowerCase().replace(/[^a-z0-9]/g, '_');
-        const def = DEFAULT_MATERIAL_RATES[key] || DEFAULT_MATERIAL_RATES[normKey] || DEFAULT_MATERIAL_RATES.pla;
-        const parsedRateRaw = rateMatch ? parseFloat(rateMatch[1]) : NaN;
-        const parsedRate = Number.isFinite(parsedRateRaw) && parsedRateRaw > 0
-          ? parsedRateRaw
-          : (def.selling_rate || studentRate || 3.5);
-        const parsedCostRaw = costMatch ? parseFloat(costMatch[1]) : NaN;
-        const parsedCost = Number.isFinite(parsedCostRaw) && parsedCostRaw >= 0
-          ? parsedCostRaw
-          : (def.cost || 0.66);
-        result[key] = {
-          name: cleanName,
-          selling_rate: parsedRate,
-          cost: parsedCost,
-          in_stock: !isRestocking
-        };
-      });
-
-      if (Object.keys(result).length > 0) {
-        return result;
-      }
+  // 4. Parse untagged comma-separated string like "PLA, PLA+, PETG, ABS, Carbon Fiber, TPU"
+  if (hasRawStr) {
+    const result = parseTaggedMaterialsString(trimmedRaw, studentRate);
+    if (Object.keys(result).length > 0) {
+      return result;
     }
   }
 
@@ -232,9 +328,11 @@ function formatCatalogNumber(value) {
 export function serializeFilamentCatalog(materials) {
   if (!materials || typeof materials !== 'object') return 'PLA, PLA+, PETG, ABS, TPU, Carbon Fiber';
   return Object.values(materials)
-    .filter(m => m && m.name)
     .map(m => {
-      const parts = [m.name];
+      if (!m) return null;
+      const cleanName = sanitizeFilamentName(m.name);
+      if (!cleanName) return null;
+      const parts = [cleanName];
       if (m.selling_rate !== undefined && m.selling_rate !== null) {
         parts.push(`[rate:${formatCatalogNumber(m.selling_rate)}]`);
       }
@@ -246,6 +344,7 @@ export function serializeFilamentCatalog(materials) {
       }
       return parts.join(' ');
     })
+    .filter(Boolean)
     .join(', ');
 }
 
@@ -294,7 +393,7 @@ export function calculateOrderQuote({
   const hourlyRate = 0;
   const timeCharge = 0;
 
-  const pickupMin = isMicroOrder ? microFlatPrice : (Number(cfg.pickup_minimum) || 50);
+  const pickupMin = microFlatPrice;
   const shippingMin = Number(cfg.shipping_minimum) || 150;
   const minimum = deliveryMode === "shipping" ? shippingMin : pickupMin;
 
@@ -437,91 +536,6 @@ export function calculatePartnerDistributions(distributableProfit, customSetting
       ownershipPct: partnerBPct * 100,
       payout: Math.round(partnerBShare * 100) / 100
     }
-  };
-}
-
-/**
- * Calculates Break-Even unit economics and machine payoff analytics.
- * Elegoo Centauri Carbon (CC1) unit model:
- * - Printer cost: 40,000 EGP
- * - Design lifespan: 2,000 operational hours
- * - Spool cost: 660 EGP / 1,000g spool = 0.66 EGP/g
- * - Selling price: 3.50 EGP/g (PLA)
- * - Gross profit margin: 2.84 EGP/g (81.1%)
- * - Break-even volume: 40,000 / 2.84 = 14,085 grams (~14.1 kg)
- * - Required extrusion speed: 14,085 / 2,000 hrs = 7.04 g/hr
- * - Payoff time at CoreXY speed (30 g/hr): ~470 hours
- * - Pure profit runway: 1,530+ hours
- * - Micro-order tier (< 17g): Flat 50 EGP
- */
-export function calculateBreakEvenMetrics({
-  printerCost = 40000,
-  lifespanHours = 2000,
-  sellingRatePerGram = 3.50,
-  spoolCostPerKg = 660,
-  rawCostPerGram = null,
-  avgSpeedGramsPerHour = 30,
-  completedGrams = 0,
-  completedHours = 0
-} = {}) {
-  const pCost = Number(printerCost) || 40000;
-  const lHours = Number(lifespanHours) || 2000;
-  const sCost = Number(spoolCostPerKg) || 660;
-  const rawCost = rawCostPerGram !== null && rawCostPerGram !== undefined && !isNaN(Number(rawCostPerGram))
-    ? Number(rawCostPerGram)
-    : (sCost / 1000);
-  const sellingRate = Number(sellingRatePerGram) || 3.50;
-  const avgSpeed = Number(avgSpeedGramsPerHour) || 30;
-
-  // Gross profit per gram
-  const grossProfitPerGram = Math.max(0.01, sellingRate - rawCost);
-
-  // Break-even filament volume in grams
-  const breakEvenGrams = Math.ceil(pCost / grossProfitPerGram);
-  const breakEvenKg = Math.round((breakEvenGrams / 1000) * 10) / 10;
-
-  // Required extrusion speed over printer lifespan (g/hr)
-  const requiredSpeedGramsPerHour = lHours > 0 ? Math.round((breakEvenGrams / lHours) * 100) / 100 : 7.04;
-
-  // Expected print hours to break-even at realistic CoreXY speed
-  const hoursToBreakEven = avgSpeed > 0 ? Math.round((breakEvenGrams / avgSpeed) * 10) / 10 : 470;
-
-  // Usable cost factoring in ~12% waste & failed prints
-  const effectiveUsableCostPerGram = Math.round((rawCost * 1.12) * 100) / 100;
-
-  // Realized progress towards break-even
-  const safeCompletedGrams = Math.max(0, Number(completedGrams) || 0);
-  const safeCompletedHours = Math.max(0, Number(completedHours) || 0);
-  const progressGramsPct = Math.min(100, Math.round((safeCompletedGrams / breakEvenGrams) * 1000) / 10);
-  const progressHoursPct = Math.min(100, Math.round((safeCompletedHours / hoursToBreakEven) * 1000) / 10);
-  const gramsRemaining = Math.max(0, breakEvenGrams - safeCompletedGrams);
-  const capitalRecovered = Math.min(pCost, Math.round(safeCompletedGrams * grossProfitPerGram * 100) / 100);
-  const capitalRemaining = Math.max(0, pCost - capitalRecovered);
-  const isBrokenEven = safeCompletedGrams >= breakEvenGrams;
-  const pureProfitRunwayHours = Math.max(0, Math.round((lHours - hoursToBreakEven) * 10) / 10);
-
-  return {
-    printerCost: pCost,
-    lifespanHours: lHours,
-    spoolCostPerKg: sCost,
-    rawCostPerGram: Math.round(rawCost * 100) / 100,
-    effectiveUsableCostPerGram,
-    sellingRatePerGram: sellingRate,
-    grossProfitPerGram: Math.round(grossProfitPerGram * 100) / 100,
-    breakEvenGrams,
-    breakEvenKg,
-    requiredSpeedGramsPerHour,
-    avgSpeedGramsPerHour: avgSpeed,
-    hoursToBreakEven,
-    pureProfitRunwayHours,
-    completedGrams: safeCompletedGrams,
-    completedHours: safeCompletedHours,
-    progressGramsPct,
-    progressHoursPct,
-    gramsRemaining,
-    capitalRecovered,
-    capitalRemaining,
-    isBrokenEven
   };
 }
 
