@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   DEFAULT_PRICING_SETTINGS,
   DEFAULT_MATERIAL_RATES,
+  normalizeShippingZones,
   calculateOrderQuote,
   calculatePartnerDistributions,
   makeFilamentKey,
@@ -24,7 +25,9 @@ import {
   getDeliveryModeFromOrder,
   formatDeliveryMode,
   normalizeDeliveryMode,
-  setDeliveryModeInNotes
+  setDeliveryModeInNotes,
+  getShippingDetailsFromOrder,
+  getCartItemsFromOrder
 } from '../utils/orderNotes';
 import {
   extractSiteConfigMeta,
@@ -37,6 +40,19 @@ import {
   resolveSignedInPartner,
   canViewDeviceFinancials
 } from '../utils/partnerVisibility';
+import {
+  isOrderDoneStatus,
+  getOrderCreatedDate,
+  getOrderCompletedDate,
+  getOrderWeeklyGoalDate,
+  setCompletedIsoInNotes,
+  formatOrderDateTime,
+  formatTurnaroundDuration,
+  toLocalDateTimeInputValue,
+  fromLocalDateTimeInputValue
+} from '../utils/orderTimestamps';
+import { cleanupOrderAdminNotesForOrders } from '../utils/orderAdminNotes';
+import OrderPhotoNotesSection from './OrderPhotoNotesSection';
 
 // ─────────────────────────────────────────────────────────────
 // Minimalist Apple HIG Icons (1.5px Stroke, SVG Monochrome)
@@ -137,10 +153,13 @@ function getPrinterFromNotes(notesOrOrder) {
     ? (notesOrOrder.notes || notesOrOrder.printer || '')
     : String(notesOrOrder);
   if (typeof notesOrOrder === 'object' && notesOrOrder.printer) {
-    return String(notesOrOrder.printer).trim();
+    const direct = String(notesOrOrder.printer).trim();
+    return direct && direct.toLowerCase() !== 'unassigned' ? direct : null;
   }
   const match = notes.match(/\[PRINTER:([^\]]+)\]/i) || notes.match(/\[Assigned Hardware:\s*([^\]]+)\]/i);
-  return match ? match[1].trim() : null;
+  if (!match) return null;
+  const resolved = match[1].trim();
+  return resolved && resolved.toLowerCase() !== 'unassigned' ? resolved : null;
 }
 
 function setPrinterInNotes(notes, printer) {
@@ -148,8 +167,32 @@ function setPrinterInNotes(notes, printer) {
     .replace(/\[PRINTER:[^\]]+\]\s*/gi, "")
     .replace(/\[Assigned Hardware:[^\]]+\]\s*/gi, "")
     .trim();
-  if (!printer) return cleanNotes;
-  return `[PRINTER:${printer}] ${cleanNotes}`.trim();
+  if (!printer || String(printer).trim().toLowerCase() === 'unassigned') return cleanNotes;
+  return `[PRINTER:${String(printer).trim()}] ${cleanNotes}`.trim();
+}
+
+function getDefaultCatalogMaterialName(catalog) {
+  const entries = Object.entries(catalog || {}).filter(([, d]) => d && typeof d === 'object');
+  const firstInStock = entries.find(([, d]) => d.in_stock !== false);
+  if (firstInStock) return firstInStock[1].name || firstInStock[0];
+  if (entries.length > 0) return entries[0][1].name || entries[0][0];
+  return 'PLA';
+}
+
+function resolveMaterialSelectValue(rawMaterial, catalog) {
+  const trimmed = String(rawMaterial || '').trim();
+  if (!trimmed) return getDefaultCatalogMaterialName(catalog);
+  const entries = Object.entries(catalog || {});
+  const targetKey = makeFilamentKey(trimmed).toLowerCase();
+  const exactOrCaseMatch = entries.find(([k, d]) => {
+    const label = String(d?.name || k).trim();
+    return label.toLowerCase() === trimmed.toLowerCase() || k.toLowerCase() === targetKey;
+  });
+  if (exactOrCaseMatch) {
+    return exactOrCaseMatch[1]?.name || exactOrCaseMatch[0];
+  }
+  // Preserve exact casing for custom or deleted/archived filaments
+  return trimmed;
 }
 
 function getDeliveryMode(orderOrNotes) {
@@ -228,8 +271,9 @@ function getOrderPaymentInfo(order) {
 }
 
 let depositColsSupported = true;
-let paymentStatusColsSupported = true;
+let paymentStatusColsSupported = false;
 let deliveryModeColSupported = true;
+let completedAtColSupported = true;
 
 function isMissingOrderColumnError(err) {
   return Boolean(
@@ -493,6 +537,9 @@ export default function AdminDashboard({
   const [selectedOrder, setSelectedOrder] = useState(null);
   const [inspectorTab, setInspectorTab] = useState('overview'); // 'overview' | 'specs' | 'payment'
   const [editingOrderTotalId, setEditingOrderTotalId] = useState(null);
+  const [editingTimestampField, setEditingTimestampField] = useState(null); // 'created' | 'completed' | null
+  const [timestampDraft, setTimestampDraft] = useState('');
+  const [savingTimestamp, setSavingTimestamp] = useState(false);
 
   // Pricing Parameters State
   const [pricingSettings, setPricingSettings] = useState(() => {
@@ -709,8 +756,16 @@ export default function AdminDashboard({
   useEffect(() => {
     if (!isQuickAddOpen) {
       setQuickOrderErrors({ weightGrams: '', printHours: '', customPrice: '' });
+      return;
     }
-  }, [isQuickAddOpen]);
+    setQuickOrder(prev => {
+      const hasMatch = Object.entries(materials || {}).some(
+        ([k, d]) => (d?.name || k) === prev.material
+      );
+      if (hasMatch) return prev;
+      return { ...prev, material: getDefaultCatalogMaterialName(materials) };
+    });
+  }, [isQuickAddOpen, materials]);
   const [quickOrder, setQuickOrder] = useState({
     name: '',
     phone: '',
@@ -792,7 +847,7 @@ export default function AdminDashboard({
     const persistedRows = orders.filter(o => isPersistedOrderId(o.id));
     if (persistedRows.length > 0) {
       depositColsSupported = persistedRows.some(o => Object.prototype.hasOwnProperty.call(o, 'deposit_required'));
-      paymentStatusColsSupported = persistedRows.some(o => Object.prototype.hasOwnProperty.call(o, 'payment_status'));
+      completedAtColSupported = persistedRows.some(o => Object.prototype.hasOwnProperty.call(o, 'completed_at'));
     }
     if (selectedOrder) {
       const fresh =
@@ -803,6 +858,11 @@ export default function AdminDashboard({
       if (fresh) setSelectedOrder(fresh);
     }
   }, [orders]);
+
+  useEffect(() => {
+    setEditingTimestampField(null);
+    setTimestampDraft('');
+  }, [selectedOrder?.id]);
 
   // ─────────────────────────────────────────────────────────────
   // Order Actions & Database Sync
@@ -819,15 +879,65 @@ export default function AdminDashboard({
       return;
     }
     const prevOrder = orders.find(o => o.id === targetId) || null;
-    setOrders(prev => prev.map(o => o.id === targetId ? { ...o, status: normStatus } : o));
-    setSelectedOrder(prev => (prev && (prev.id === targetId || (prevOrder?.tracking_code && prev.tracking_code === prevOrder.tracking_code)) ? { ...prev, id: targetId, status: normStatus } : prev));
+    const wasDone = isOrderDoneStatus(prevOrder?.status);
+    const nextIsDone = isOrderDoneStatus(normStatus);
+    const existingCompletedDate = prevOrder ? getOrderCompletedDate(prevOrder) : null;
+    const nextCompletedIso = nextIsDone
+      ? (wasDone && existingCompletedDate ? existingCompletedDate.toISOString() : new Date().toISOString())
+      : null;
+    const cleanedNotesForReopen = !nextIsDone && prevOrder?.notes
+      ? setCompletedIsoInNotes(prevOrder.notes, null)
+      : prevOrder?.notes;
+
+    const optimisticPatch = {
+      status: normStatus,
+      completed_at: nextCompletedIso,
+      ...(cleanedNotesForReopen !== undefined && cleanedNotesForReopen !== prevOrder?.notes
+        ? { notes: cleanedNotesForReopen }
+        : {})
+    };
+
+    setOrders(prev => prev.map(o => o.id === targetId ? { ...o, ...optimisticPatch } : o));
+    setSelectedOrder(prev => (prev && (prev.id === targetId || (prevOrder?.tracking_code && prev.tracking_code === prevOrder.tracking_code)) ? { ...prev, id: targetId, ...optimisticPatch } : prev));
     try {
       if (supabase) {
-        const { error } = await supabase.from('orders').update({ status: normStatus }).eq('id', targetId);
-        if (error) throw error;
+        let updateErr = null;
+        if (completedAtColSupported) {
+          const payload = {
+            status: normStatus,
+            completed_at: nextCompletedIso,
+            ...(cleanedNotesForReopen !== undefined && cleanedNotesForReopen !== prevOrder?.notes
+              ? { notes: cleanedNotesForReopen }
+              : {})
+          };
+          ({ error: updateErr } = await supabase.from('orders').update(payload).eq('id', targetId));
+          if (isMissingOrderColumnError(updateErr) && /completed_at/i.test(updateErr.message || '')) {
+            completedAtColSupported = false;
+            const fallbackNotes = setCompletedIsoInNotes(prevOrder?.notes || '', nextCompletedIso);
+            ({ error: updateErr } = await supabase
+              .from('orders')
+              .update({ status: normStatus, notes: fallbackNotes })
+              .eq('id', targetId));
+            if (!updateErr) {
+              setOrders(prev => prev.map(o => o.id === targetId ? { ...o, notes: fallbackNotes } : o));
+              setSelectedOrder(prev => (prev && prev.id === targetId ? { ...prev, notes: fallbackNotes } : prev));
+            }
+          }
+        } else {
+          const fallbackNotes = setCompletedIsoInNotes(prevOrder?.notes || '', nextCompletedIso);
+          ({ error: updateErr } = await supabase
+            .from('orders')
+            .update({ status: normStatus, notes: fallbackNotes })
+            .eq('id', targetId));
+          if (!updateErr) {
+            setOrders(prev => prev.map(o => o.id === targetId ? { ...o, notes: fallbackNotes } : o));
+            setSelectedOrder(prev => (prev && prev.id === targetId ? { ...prev, notes: fallbackNotes } : prev));
+          }
+        }
+        if (updateErr) throw updateErr;
       }
       if (triggerOrderEmail && prevOrder && prevOrder.status !== normStatus) {
-        const emailResult = await triggerOrderEmail('UPDATE', { ...prevOrder, status: normStatus }, prevOrder);
+        const emailResult = await triggerOrderEmail('UPDATE', { ...prevOrder, ...optimisticPatch }, prevOrder);
         if (emailResult?.success && prevOrder.email) {
           addToast(`Status updated: ${normStatus} (email notification sent)`, 'info');
           return;
@@ -841,6 +951,139 @@ export default function AdminDashboard({
     }
   };
 
+  const handleBeginEditTimestamp = (order, field) => {
+    if (!order) return;
+    const baseDate = field === 'created'
+      ? (getOrderCreatedDate(order) || new Date())
+      : (getOrderCompletedDate(order) || getOrderCreatedDate(order) || new Date());
+    setEditingTimestampField(field);
+    setTimestampDraft(toLocalDateTimeInputValue(baseDate));
+  };
+
+  const handleSaveOrderTimestamp = async (order, field, explicitIso = undefined) => {
+    if (!order || !isPersistedOrderId(order.id)) {
+      addToast('Saving order, please wait a moment', 'info');
+      return;
+    }
+
+    let nextIso = null;
+    let nextDateObj = null;
+    if (explicitIso === null) {
+      if (field === 'created') {
+        addToast('Created timestamp cannot be empty', 'error');
+        return;
+      }
+      nextIso = null;
+    } else if (typeof explicitIso === 'string') {
+      nextIso = explicitIso;
+      nextDateObj = new Date(explicitIso);
+    } else {
+      const parsed = fromLocalDateTimeInputValue(timestampDraft);
+      if (!parsed.ok) {
+        addToast(parsed.error, 'error');
+        return;
+      }
+      nextIso = parsed.iso;
+      nextDateObj = parsed.date;
+    }
+
+    if (nextDateObj && !Number.isNaN(nextDateObj.getTime())) {
+      if (field === 'created') {
+        const existingCompleted = getOrderCompletedDate(order);
+        if (existingCompleted && nextDateObj.getTime() > existingCompleted.getTime()) {
+          addToast('Order Created cannot be later than Order Completed', 'error');
+          return;
+        }
+      } else if (field === 'completed') {
+        const existingCreated = getOrderCreatedDate(order);
+        if (existingCreated && nextDateObj.getTime() < existingCreated.getTime()) {
+          addToast('Order Completed cannot be earlier than Order Created', 'error');
+          return;
+        }
+      }
+    }
+
+    setSavingTimestamp(true);
+    const prevOrdersSnapshot = orders;
+
+    if (field === 'created') {
+      setOrders(prev => prev.map(o => o.id === order.id ? { ...o, createdat: nextIso } : o));
+      setSelectedOrder(prev => (prev && prev.id === order.id ? { ...prev, createdat: nextIso } : prev));
+      try {
+        if (supabase) {
+          const { error } = await supabase
+            .from('orders')
+            .update({ createdat: nextIso })
+            .eq('id', order.id);
+          if (error) throw error;
+        }
+        setEditingTimestampField(null);
+        addToast('Created timestamp updated', 'success');
+      } catch (err) {
+        console.error('Failed to update created timestamp:', err);
+        setOrders(prevOrdersSnapshot);
+        addToast('Failed to update created timestamp', 'error');
+        fetchOrders();
+      } finally {
+        setSavingTimestamp(false);
+      }
+      return;
+    }
+
+    // field === 'completed'
+    const cleanedNotes = setCompletedIsoInNotes(order.notes || '', null);
+    const optimistic = {
+      completed_at: nextIso,
+      ...(cleanedNotes !== (order.notes || '') ? { notes: cleanedNotes } : {})
+    };
+    setOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...optimistic } : o));
+    setSelectedOrder(prev => (prev && prev.id === order.id ? { ...prev, ...optimistic } : prev));
+
+    try {
+      if (supabase) {
+        let updateErr = null;
+        if (completedAtColSupported) {
+          ({ error: updateErr } = await supabase
+            .from('orders')
+            .update(optimistic)
+            .eq('id', order.id));
+          if (isMissingOrderColumnError(updateErr) && /completed_at/i.test(updateErr.message || '')) {
+            completedAtColSupported = false;
+            const fallbackNotes = setCompletedIsoInNotes(order.notes || '', nextIso);
+            ({ error: updateErr } = await supabase
+              .from('orders')
+              .update({ notes: fallbackNotes })
+              .eq('id', order.id));
+            if (!updateErr) {
+              setOrders(prev => prev.map(o => o.id === order.id ? { ...o, notes: fallbackNotes } : o));
+              setSelectedOrder(prev => (prev && prev.id === order.id ? { ...prev, notes: fallbackNotes } : prev));
+            }
+          }
+        } else {
+          const fallbackNotes = setCompletedIsoInNotes(order.notes || '', nextIso);
+          ({ error: updateErr } = await supabase
+            .from('orders')
+            .update({ notes: fallbackNotes })
+            .eq('id', order.id));
+          if (!updateErr) {
+            setOrders(prev => prev.map(o => o.id === order.id ? { ...o, notes: fallbackNotes } : o));
+            setSelectedOrder(prev => (prev && prev.id === order.id ? { ...prev, notes: fallbackNotes } : prev));
+          }
+        }
+        if (updateErr) throw updateErr;
+      }
+      setEditingTimestampField(null);
+      addToast(nextIso ? 'Completed timestamp updated' : 'Completed timestamp cleared', 'success');
+    } catch (err) {
+      console.error('Failed to update completed timestamp:', err);
+      setOrders(prevOrdersSnapshot);
+      addToast('Failed to update completed timestamp', 'error');
+      fetchOrders();
+    } finally {
+      setSavingTimestamp(false);
+    }
+  };
+
   const handleAssignPrinter = async (orderId, printerName) => {
     if (!isPersistedOrderId(orderId)) {
       addToast('Saving order, please wait a moment', 'info');
@@ -848,16 +1091,17 @@ export default function AdminDashboard({
     }
     const targetOrder = orders.find(o => o.id === orderId);
     if (!targetOrder) return;
-    const updatedNotes = setPrinterInNotes(targetOrder.notes, printerName);
+    const isUnassigned = !printerName || String(printerName).trim().toLowerCase() === 'unassigned';
+    const updatedNotes = setPrinterInNotes(targetOrder.notes, isUnassigned ? null : printerName);
 
-    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, notes: updatedNotes } : o));
-    setSelectedOrder(prev => (prev && prev.id === orderId ? { ...prev, notes: updatedNotes } : prev));
+    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, notes: updatedNotes, printer: isUnassigned ? null : printerName } : o));
+    setSelectedOrder(prev => (prev && prev.id === orderId ? { ...prev, notes: updatedNotes, printer: isUnassigned ? null : printerName } : prev));
     try {
       if (supabase) {
         const { error } = await supabase.from('orders').update({ notes: updatedNotes }).eq('id', orderId);
         if (error) throw error;
       }
-      addToast(`Assigned to ${printerName}`, 'success');
+      addToast(isUnassigned ? 'Printer unassigned' : `Assigned to ${printerName}`, 'success');
     } catch (err) {
       console.error('Printer assignment failed:', err);
       fetchOrders();
@@ -1024,12 +1268,12 @@ export default function AdminDashboard({
       name: order.name || '',
       phone: order.phone || '',
       ordername: order.ordername || '',
-      material: (order.material || 'PLA').toUpperCase(),
+      material: resolveMaterialSelectValue(order.material, materials),
       weightgrams: order.weightgrams || 0,
       printhours: getOrderPrintHours(order),
       totalprice: order.totalprice || 0,
       delivery_mode: getDeliveryMode(order),
-      printer: getPrinterFromNotes(order.notes) || 'CC Abdalla',
+      printer: getPrinterFromNotes(order.notes) || 'Unassigned',
       tier: q.tier,
       layerHeight: q.layerHeight,
       infill: q.infill,
@@ -1058,7 +1302,8 @@ export default function AdminDashboard({
 
     const normalizedDelivery = normalizeDeliveryMode(delivery_mode);
     const currentOrder = orders.find(o => o.id === id);
-    let updatedNotes = setPrinterInNotes(currentOrder?.notes || '', printer);
+    const resolvedPrinter = (!printer || String(printer).trim().toLowerCase() === 'unassigned') ? null : printer;
+    let updatedNotes = setPrinterInNotes(currentOrder?.notes || '', resolvedPrinter);
     updatedNotes = setOrderQualityInNotes(updatedNotes, { tier, layerHeight, infill, supports });
     updatedNotes = updatedNotes
       .replace(/\[HOURS:[^\]]+\]/gi, '')
@@ -1098,6 +1343,7 @@ export default function AdminDashboard({
     const updatedState = {
       ...(currentOrder || {}),
       ...basePayload,
+      printer: resolvedPrinter,
       deposit_required: depositSync.deposit,
       remaining_balance: depositSync.remaining,
       printhours: Number(printhours) || 0,
@@ -1154,6 +1400,7 @@ export default function AdminDashboard({
     if (selectedOrder?.id === orderId) setSelectedOrder(null);
     try {
       if (supabase) {
+        await cleanupOrderAdminNotesForOrders(supabase, orderId);
         const { error } = await supabase.from('orders').delete().eq('id', orderId);
         if (error) throw error;
       }
@@ -1189,8 +1436,7 @@ export default function AdminDashboard({
     const updatedNotes = setOrderPaymentInNotes(targetOrder.notes, validStatus, paidAmount);
 
     const updatedOrderFields = {
-      payment_status: validStatus,
-      paid_amount: paidAmount,
+      ...(paymentStatusColsSupported ? { payment_status: validStatus, paid_amount: paidAmount } : {}),
       deposit_paid: paidAmount,
       remaining_balance: remainingBalance,
       notes: updatedNotes
@@ -1391,7 +1637,8 @@ export default function AdminDashboard({
       const microFlat = Number(pricingSettings.micro_order_flat_price ?? DEFAULT_PRICING_SETTINGS.micro_order_flat_price) || 50;
       const cleanedPricingSettings = {
         ...pricingSettings,
-        pickup_minimum: microFlat
+        pickup_minimum: microFlat,
+        shipping_zones: normalizeShippingZones(pricingSettings.shipping_zones)
       };
 
       localStorage.setItem('etba3ly_pricing_settings', JSON.stringify(cleanedPricingSettings));
@@ -1579,8 +1826,6 @@ export default function AdminDashboard({
       if (insertedRow && isPersistedOrderId(insertedRow.id)) {
         const finalRow = {
           ...insertedRow,
-          payment_status: insertedRow.payment_status || 'unpaid',
-          paid_amount: Number(insertedRow.paid_amount || 0),
           deposit_paid: Number(insertedRow.deposit_paid || 0),
           deposit_required: insertedRow.deposit_required ?? depositSync.deposit,
           remaining_balance: insertedRow.remaining_balance ?? finalPrice,
@@ -1600,7 +1845,7 @@ export default function AdminDashboard({
         orderName: '',
         weightGrams: 30,
         printHours: 1.5,
-        material: 'pla',
+        material: getDefaultCatalogMaterialName(materials),
         printer: 'CC Abdalla',
         tier: 'standard',
         customPrice: '',
@@ -1738,13 +1983,10 @@ export default function AdminDashboard({
     });
 
     orders.forEach(o => {
-      const s = (o.status || '').toLowerCase().trim();
-      const isDone = s === 'done' || s === 'completed' || s === 'delivered';
-      const isPrinting = s === 'printing';
-      if (!isDone && !isPrinting) return;
+      if (!isOrderDoneStatus(o.status)) return;
 
-      const orderDate = o.createdat ? new Date(o.createdat) : (o.created_at ? new Date(o.created_at) : null);
-      const orderMs = (orderDate && !isNaN(orderDate.getTime())) ? orderDate.getTime() : 0;
+      const effectiveDate = getOrderWeeklyGoalDate(o);
+      const orderMs = effectiveDate ? effectiveDate.getTime() : 0;
       const w = Number(o.weightgrams) || 0;
       const rev = Number(o.totalprice) || 0;
       const printer = getPrinterFromNotes(o.notes);
@@ -1752,7 +1994,7 @@ export default function AdminDashboard({
       const matCostRate = resolveMaterialRateEntry(materials, o.material || 'pla').cost;
       const directCost = w * matCostRate;
 
-      // Match current week
+      // Match current week using Completed At (falling back to Created At only for legacy unrecorded completed orders)
       if (orderMs >= startOfWeekMs && orderMs <= endOfWeek.getTime()) {
         thisWeekGrams += w;
         thisWeekRevenue += rev;
@@ -1794,7 +2036,7 @@ export default function AdminDashboard({
       thisWeekRevenue: Math.round(thisWeekRevenue * 100) / 100,
       thisWeekDirectCost: Math.round(thisWeekDirectCost * 100) / 100,
       thisWeekProfit: Math.round(thisWeekProfit * 100) / 100,
-      thisWeekOrders: thisWeekOrders.sort((a, b) => new Date(b.createdat || 0) - new Date(a.createdat || 0)),
+      thisWeekOrders: thisWeekOrders.sort((a, b) => (getOrderWeeklyGoalDate(b)?.getTime() || 0) - (getOrderWeeklyGoalDate(a)?.getTime() || 0)),
       dailyBreakdown,
       weekRangeFormatted: `${startOfWeek.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} – ${endOfWeek.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`
     };
@@ -3133,7 +3375,7 @@ export default function AdminDashboard({
                       )}
                     </div>
                     <div style={{ fontSize: 11, color: theme.textMuted }}>
-                      Current Week: {weeklyAnalytics.weekRangeFormatted}
+                      Current Week: {weeklyAnalytics.weekRangeFormatted} · By completion date
                     </div>
                   </div>
                 </div>
@@ -3430,6 +3672,112 @@ export default function AdminDashboard({
                 </div>
 
 
+                {/* Shipping Zones & Fees (Global Across Entire Website) */}
+                <div style={{ marginTop: 8, paddingTop: 18, borderTop: `1px solid ${theme.borderSubtle}` }}>
+                  <div style={{ marginBottom: 10 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600, color: theme.text }}>Delivery Zones &amp; Fees</div>
+                    <div style={{ fontSize: 11.5, color: theme.textSecondary, marginTop: 2 }}>
+                      Changes apply live across the Ready-Made Store, Shopping Cart, and Custom 3D Print checkout. Campus Pickup is always free.
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {Object.values(normalizeShippingZones(pricingSettings.shipping_zones)).map((zone) => (
+                      <div
+                        key={zone.key}
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: isMobile ? '1fr 90px auto' : 'minmax(180px, 1fr) 140px auto',
+                          gap: 10,
+                          alignItems: 'center',
+                          padding: '8px 12px',
+                          borderRadius: 8,
+                          background: theme.canvas,
+                          border: `1px solid ${theme.border}`
+                        }}
+                      >
+                        <input
+                          type="text"
+                          aria-label={`${zone.key} zone name`}
+                          value={zone.name}
+                          onChange={(e) => {
+                            markPricingDirty();
+                            const cur = normalizeShippingZones(pricingSettings.shipping_zones);
+                            setPricingSettings({
+                              ...pricingSettings,
+                              shipping_zones: {
+                                ...cur,
+                                [zone.key]: { ...cur[zone.key], name: e.target.value }
+                              }
+                            });
+                          }}
+                          style={{
+                            width: '100%',
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            background: theme.surface,
+                            color: theme.text,
+                            border: `1px solid ${theme.border}`,
+                            fontSize: 12.5
+                          }}
+                        />
+                        <MathNumberInput
+                          aria-label={`${zone.name} fee EGP`}
+                          precision={0}
+                          suffix="EGP"
+                          value={zone.cost}
+                          onValueChange={(val) => {
+                            markPricingDirty();
+                            const cur = normalizeShippingZones(pricingSettings.shipping_zones);
+                            setPricingSettings({
+                              ...pricingSettings,
+                              shipping_zones: {
+                                ...cur,
+                                [zone.key]: { ...cur[zone.key], cost: Math.max(0, Number(val) || 0) }
+                              }
+                            });
+                          }}
+                          style={{
+                            width: '100%',
+                            padding: '6px 36px 6px 8px',
+                            borderRadius: 6,
+                            background: theme.surface,
+                            color: theme.text,
+                            border: `1px solid ${theme.border}`,
+                            fontSize: 12.5,
+                            fontWeight: 600
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            markPricingDirty();
+                            const cur = normalizeShippingZones(pricingSettings.shipping_zones);
+                            setPricingSettings({
+                              ...pricingSettings,
+                              shipping_zones: {
+                                ...cur,
+                                [zone.key]: { ...cur[zone.key], enabled: zone.enabled === false }
+                              }
+                            });
+                          }}
+                          style={{
+                            padding: '5px 11px',
+                            borderRadius: 980,
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                            border: zone.enabled !== false ? '1px solid rgba(52, 199, 89, 0.35)' : `1px solid ${theme.border}`,
+                            background: zone.enabled !== false ? 'rgba(52, 199, 89, 0.14)' : theme.surface,
+                            color: zone.enabled !== false ? theme.statusGreen : theme.textSecondary
+                          }}
+                        >
+                          {zone.enabled !== false ? 'Active' : 'Hidden'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
                 {/* Materials Table */}
                 <div style={{ marginTop: 12 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
@@ -3473,7 +3821,17 @@ export default function AdminDashboard({
                       <button
                         type="button"
                         disabled={savingSettings}
-                        onClick={() => handleSaveFinancials(null)}
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={() => {
+                          if (document.activeElement && typeof document.activeElement.blur === 'function') {
+                            // Commit any focused MathNumberInput without firing a second overlapping save
+                            if (document.activeElement.tagName === 'INPUT') {
+                              document.activeElement.blur();
+                              return;
+                            }
+                          }
+                          handleSaveFinancials(null);
+                        }}
                         style={{
                           padding: '6px 14px',
                           borderRadius: 980,
@@ -3946,7 +4304,7 @@ export default function AdminDashboard({
         {/* 3. APPLE INSPECTOR SHEET (DRAWER ON MOBILE, STICKY ON DESKTOP) */}
         {/* ───────────────────────────────────────────────────────────── */}
         {(() => {
-          if (!selectedOrder) return null;
+          if (!selectedOrder || activeNav !== 'orders') return null;
           const selectedQuality = getOrderQuality(selectedOrder);
 
           const inspectorContent = (
@@ -4134,6 +4492,78 @@ export default function AdminDashboard({
                         <option value="shipping">Nationwide Shipping</option>
                       </select>
                     </div>
+
+                    {(() => {
+                      const shipInfo = getShippingDetailsFromOrder(selectedOrder);
+                      const cartLines = getCartItemsFromOrder(selectedOrder);
+                      const rawNotesStr = String(selectedOrder.notes || '');
+                      const hasOversize = /\[OVERSIZE:yes\]/i.test(rawNotesStr);
+                      const meshWarnMatch = rawNotesStr.match(/\[MESH_WARN:([^\]]+)\]/i);
+                      if (shipInfo.mode !== 'shipping' && cartLines.length === 0 && !hasOversize && !meshWarnMatch) return null;
+                      return (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          {(hasOversize || meshWarnMatch) && (
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                              {hasOversize && (
+                                <span style={{ padding: '3px 9px', borderRadius: 980, fontSize: 11, fontWeight: 700, background: 'rgba(255, 59, 48, 0.14)', border: '1px solid rgba(255, 59, 48, 0.35)', color: theme.statusRed }}>
+                                  Oversize (&gt; 256mm)
+                                </span>
+                              )}
+                              {meshWarnMatch && (
+                                <span style={{ padding: '3px 9px', borderRadius: 980, fontSize: 11, fontWeight: 700, background: 'rgba(255, 159, 10, 0.14)', border: '1px solid rgba(255, 159, 10, 0.35)', color: theme.statusOrange }}>
+                                  Mesh: {meshWarnMatch[1]}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {shipInfo.mode === 'shipping' && (shipInfo.zoneName || shipInfo.address || shipInfo.shippingFee > 0) && (
+                            <div style={{ padding: '9px 11px', borderRadius: 8, background: theme.canvas, border: `1px solid ${theme.border}`, fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                <span style={{ color: theme.textSecondary }}>
+                                  Zone: <strong style={{ color: theme.text }}>{shipInfo.zoneName || shipInfo.zoneKey || 'Standard'}</strong>
+                                </span>
+                                {shipInfo.shippingFee > 0 && (
+                                  <strong style={{ color: theme.accent }}>{shipInfo.shippingFee} EGP</strong>
+                                )}
+                              </div>
+                              {shipInfo.address && (
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                  <span style={{ color: theme.text, lineHeight: 1.35 }}>{shipInfo.address}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard?.writeText(shipInfo.address).catch(() => {});
+                                      addToast('Address copied', 'info');
+                                    }}
+                                    style={{ padding: '2px 8px', borderRadius: 980, fontSize: 11, fontWeight: 600, background: theme.buttonSecondaryBg, color: theme.text, border: `1px solid ${theme.border}`, cursor: 'pointer', flexShrink: 0 }}
+                                  >
+                                    Copy
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {cartLines.length > 0 && (
+                            <div style={{ padding: '9px 11px', borderRadius: 8, background: theme.canvas, border: `1px solid ${theme.border}`, fontSize: 12, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                              <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', color: theme.textSecondary }}>
+                                Order Items ({cartLines.length})
+                              </div>
+                              {cartLines.map((cl, idx) => (
+                                <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                                  <span style={{ color: theme.text }}>
+                                    {cl.n} &times;{cl.q}
+                                    {cl.d ? <span style={{ color: theme.textSecondary }}> · {cl.d}</span> : null}
+                                  </span>
+                                  <strong style={{ color: theme.text, flexShrink: 0 }}>{(Number(cl.u) * Number(cl.q)).toFixed(0)} EGP</strong>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* Quality Profile Badge */}
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
@@ -4373,54 +4803,271 @@ export default function AdminDashboard({
                 )}
 
                 {/* Tab 2: Specifications */}
-                {inspectorTab === 'specs' && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12, fontSize: 13 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
-                      <span style={{ color: theme.textSecondary }}>Material</span>
-                      <strong style={{ color: theme.text }}>{selectedOrder.material || 'PLA'}</strong>
+                {inspectorTab === 'specs' && (() => {
+                  const createdDate = getOrderCreatedDate(selectedOrder);
+                  const completedDate = getOrderCompletedDate(selectedOrder);
+                  const orderIsDone = isOrderDoneStatus(selectedOrder.status);
+                  const orderIsCancelled = String(selectedOrder.status || '').toLowerCase().trim() === 'cancelled';
+                  const turnaroundText = orderIsDone && createdDate && completedDate
+                    ? formatTurnaroundDuration(createdDate, completedDate)
+                    : null;
+
+                  const renderBufferedTimestampEditor = (field, hasExistingDate) => (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        padding: '10px',
+                        borderRadius: 10,
+                        background: theme.canvas,
+                        border: `1px solid ${theme.border}`,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8
+                      }}
+                    >
+                      <input
+                        type="datetime-local"
+                        aria-label={field === 'created' ? 'Edit order created date and time' : 'Edit order completed date and time'}
+                        value={timestampDraft}
+                        onChange={(e) => setTimestampDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.nativeEvent?.isComposing) {
+                            e.preventDefault();
+                            handleSaveOrderTimestamp(selectedOrder, field);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setEditingTimestampField(null);
+                          }
+                        }}
+                        style={{
+                          width: '100%',
+                          padding: '7px 10px',
+                          borderRadius: 7,
+                          border: `1px solid ${theme.border}`,
+                          background: theme.surface,
+                          color: theme.text,
+                          fontSize: 12.5,
+                          fontFamily: 'inherit',
+                          fontVariantNumeric: 'tabular-nums',
+                          colorScheme: isAppleDark ? 'dark' : 'light',
+                          boxSizing: 'border-box'
+                        }}
+                      />
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            onClick={() => setTimestampDraft(toLocalDateTimeInputValue(new Date()))}
+                            style={{
+                              padding: '4px 10px',
+                              borderRadius: 980,
+                              border: `1px solid ${theme.border}`,
+                              background: theme.surface,
+                              color: theme.textSecondary,
+                              fontSize: 11,
+                              fontWeight: 600,
+                              cursor: 'pointer'
+                            }}
+                          >
+                            Now
+                          </button>
+                          {field === 'completed' && hasExistingDate && (
+                            <button
+                              type="button"
+                              disabled={savingTimestamp}
+                              onClick={() => handleSaveOrderTimestamp(selectedOrder, 'completed', null)}
+                              style={{
+                                padding: '4px 10px',
+                                borderRadius: 980,
+                                border: '1px solid rgba(255, 59, 48, 0.25)',
+                                background: 'rgba(255, 59, 48, 0.08)',
+                                color: theme.statusRed,
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: 'pointer'
+                              }}
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            disabled={savingTimestamp}
+                            onClick={() => setEditingTimestampField(null)}
+                            style={{
+                              padding: '4px 10px',
+                              borderRadius: 980,
+                              border: `1px solid ${theme.border}`,
+                              background: 'transparent',
+                              color: theme.textSecondary,
+                              fontSize: 11,
+                              fontWeight: 600,
+                              cursor: 'pointer'
+                            }}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingTimestamp}
+                            onClick={() => handleSaveOrderTimestamp(selectedOrder, field)}
+                            style={{
+                              padding: '4px 12px',
+                              borderRadius: 980,
+                              border: 'none',
+                              background: theme.accent,
+                              color: '#ffffff',
+                              fontSize: 11,
+                              fontWeight: 600,
+                              cursor: savingTimestamp ? 'wait' : 'pointer',
+                              opacity: savingTimestamp ? 0.7 : 1
+                            }}
+                          >
+                            {savingTimestamp ? 'Saving...' : 'Save'}
+                          </button>
+                        </div>
+                      </div>
                     </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
-                      <span style={{ color: theme.textSecondary }}>Filament Weight</span>
-                      <strong style={{ color: theme.text }}>{selectedOrder.weightgrams || 0} grams</strong>
+                  );
+
+                  return (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, fontSize: 13 }}>
+                      {/* Created At Row + Buffered Inline Editor */}
+                      <div style={{ borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <span style={{ color: theme.textSecondary }}>Order Created</span>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                            <strong style={{ color: createdDate ? theme.text : theme.textMuted, fontVariantNumeric: 'tabular-nums' }}>
+                              {createdDate ? formatOrderDateTime(createdDate) : 'Not recorded'}
+                            </strong>
+                            {editingTimestampField !== 'created' && (
+                              <button
+                                type="button"
+                                onClick={() => handleBeginEditTimestamp(selectedOrder, 'created')}
+                                style={{
+                                  background: 'none',
+                                  border: 'none',
+                                  padding: '2px 4px',
+                                  margin: '-2px -4px',
+                                  color: theme.accent,
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                Edit
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {editingTimestampField === 'created' && renderBufferedTimestampEditor('created', Boolean(createdDate))}
+                      </div>
+
+                      {/* Completed At Row + Buffered Inline Editor */}
+                      <div style={{ borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <span style={{ color: theme.textSecondary }}>Order Completed</span>
+                          {orderIsDone ? (
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                              <strong style={{ color: completedDate ? theme.statusGreen : theme.textMuted, fontVariantNumeric: 'tabular-nums' }}>
+                                {completedDate ? formatOrderDateTime(completedDate) : 'Not recorded'}
+                              </strong>
+                              {editingTimestampField !== 'completed' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleBeginEditTimestamp(selectedOrder, 'completed')}
+                                  style={{
+                                    background: 'none',
+                                    border: 'none',
+                                    padding: '2px 4px',
+                                    margin: '-2px -4px',
+                                    color: theme.accent,
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  {completedDate ? 'Edit' : 'Set Date'}
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <strong style={{ color: orderIsCancelled ? theme.statusRed : theme.textMuted }}>
+                              {orderIsCancelled ? 'Cancelled' : 'In Progress'}
+                            </strong>
+                          )}
+                        </div>
+                        {orderIsDone && editingTimestampField === 'completed' && renderBufferedTimestampEditor('completed', Boolean(completedDate))}
+                      </div>
+
+                      {/* Turnaround Duration Row (shown when completed with both dates) */}
+                      {turnaroundText && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                          <span style={{ color: theme.textSecondary }}>Turnaround Time</span>
+                          <strong style={{ color: theme.text, fontVariantNumeric: 'tabular-nums' }}>{turnaroundText}</strong>
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                        <span style={{ color: theme.textSecondary }}>Material</span>
+                        <strong style={{ color: theme.text }}>{selectedOrder.material || 'PLA'}</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                        <span style={{ color: theme.textSecondary }}>Filament Weight</span>
+                        <strong style={{ color: theme.text }}>{selectedOrder.weightgrams || 0} grams</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                        <span style={{ color: theme.textSecondary }}>Estimated Print Time</span>
+                        <strong style={{ color: theme.text }}>~{getOrderPrintHours(selectedOrder).toFixed(1)} hours</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                        <span style={{ color: theme.textSecondary }}>Color Choice</span>
+                        <strong style={{ color: theme.text }}>{selectedOrder.color || 'White'}</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                        <span style={{ color: theme.textSecondary }}>Fulfillment Mode</span>
+                        <strong style={{ color: theme.text }}>{formatDeliveryMode(getDeliveryMode(selectedOrder))}</strong>
+                      </div>
+                      {/* Quality Settings Detailed Breakdown */}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                        <span style={{ color: theme.textSecondary }}>Quality Preset</span>
+                        <strong style={{
+                          color: selectedQuality.tier === 'professional' ? '#af52de' : selectedQuality.tier === 'economy' ? theme.statusOrange : theme.accent,
+                          textTransform: 'capitalize'
+                        }}>
+                          {selectedQuality.label}
+                        </strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                        <span style={{ color: theme.textSecondary }}>Layer Height</span>
+                        <strong style={{ color: theme.text }}>{selectedQuality.layerHeight.toFixed(2)} mm</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
+                        <span style={{ color: theme.textSecondary }}>Infill Density</span>
+                        <strong style={{ color: theme.text }}>{selectedQuality.infill}%</strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: theme.textSecondary }}>Supports Generation</span>
+                        <strong style={{ color: selectedQuality.supports ? theme.statusGreen : theme.textSecondary }}>
+                          {selectedQuality.supports ? 'Enabled (Active)' : 'Disabled (None)'}
+                        </strong>
+                      </div>
+
+                      {/* Admin-Only Internal Note & Photo Notes Section */}
+                      <OrderPhotoNotesSection
+                        key={selectedOrder.id}
+                        orderId={selectedOrder.id}
+                        isPersisted={isPersistedOrderId(selectedOrder.id)}
+                        supabase={supabase}
+                        theme={theme}
+                        isAppleDark={isAppleDark}
+                        addToast={addToast}
+                      />
                     </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
-                      <span style={{ color: theme.textSecondary }}>Estimated Print Time</span>
-                      <strong style={{ color: theme.text }}>~{getOrderPrintHours(selectedOrder).toFixed(1)} hours</strong>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
-                      <span style={{ color: theme.textSecondary }}>Color Choice</span>
-                      <strong style={{ color: theme.text }}>{selectedOrder.color || 'White'}</strong>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
-                      <span style={{ color: theme.textSecondary }}>Fulfillment Mode</span>
-                      <strong style={{ color: theme.text }}>{formatDeliveryMode(getDeliveryMode(selectedOrder))}</strong>
-                    </div>
-                    {/* Quality Settings Detailed Breakdown */}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
-                      <span style={{ color: theme.textSecondary }}>Quality Preset</span>
-                      <strong style={{
-                        color: selectedQuality.tier === 'professional' ? '#af52de' : selectedQuality.tier === 'economy' ? theme.statusOrange : theme.accent,
-                        textTransform: 'capitalize'
-                      }}>
-                        {selectedQuality.label}
-                      </strong>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
-                      <span style={{ color: theme.textSecondary }}>Layer Height</span>
-                      <strong style={{ color: theme.text }}>{selectedQuality.layerHeight.toFixed(2)} mm</strong>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: `1px solid ${theme.borderSubtle}`, paddingBottom: 8 }}>
-                      <span style={{ color: theme.textSecondary }}>Infill Density</span>
-                      <strong style={{ color: theme.text }}>{selectedQuality.infill}%</strong>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <span style={{ color: theme.textSecondary }}>Supports Generation</span>
-                      <strong style={{ color: selectedQuality.supports ? theme.statusGreen : theme.textSecondary }}>
-                        {selectedQuality.supports ? 'Enabled (Active)' : 'Disabled (None)'}
-                      </strong>
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {/* Tab 3: Payment */}
                 {inspectorTab === 'payment' && (() => {
@@ -4751,10 +5398,11 @@ export default function AdminDashboard({
                   Assigned Hardware
                 </label>
                 <select
-                  value={editingOrderData.printer}
+                  value={editingOrderData.printer || 'Unassigned'}
                   onChange={e => setEditingOrderData({ ...editingOrderData, printer: e.target.value })}
                   style={{ width: '100%', padding: '8px 12px', borderRadius: 8, background: theme.canvas, color: theme.text, border: `1px solid ${theme.border}`, fontSize: 13 }}
                 >
+                  <option value="Unassigned">Unassigned</option>
                   <option value="CC Abdalla">CC Abdalla (Abdalla)</option>
                   <option value="CC Mazen">CC Mazen (Mazen)</option>
                 </select>
@@ -4772,8 +5420,8 @@ export default function AdminDashboard({
                   {Object.entries(materials).map(([k, d]) => (
                     <option key={k} value={d.name || k}>{d.name || k}</option>
                   ))}
-                  {editingOrderData.material && !Object.values(materials).some(m => m.name.toLowerCase() === String(editingOrderData.material).toLowerCase()) && (
-                    <option value={editingOrderData.material}>{editingOrderData.material}</option>
+                  {editingOrderData.material && !Object.entries(materials).some(([k, d]) => (d?.name || k) === editingOrderData.material) && (
+                    <option value={editingOrderData.material}>{editingOrderData.material} (Archived / Custom)</option>
                   )}
                 </select>
               </div>

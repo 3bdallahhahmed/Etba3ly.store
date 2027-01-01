@@ -512,7 +512,25 @@ export function parseModelArrayBuffer(buffer, fileNameOrUrl = '') {
   }
 
   const loader = new STLLoader();
-  let geometry = loader.parse(buffer);
+  let stlBuffer = buffer;
+
+  // Handle binary STLs whose 80-byte header starts with "solid" and include trailing padding bytes,
+  // which Three.js STLLoader.isBinary otherwise misclassifies as empty ASCII STLs.
+  if (bytes.byteLength >= 134) {
+    const headAscii = new TextDecoder().decode(bytes.subarray(0, Math.min(bytes.byteLength, 512)));
+    if (/^solid\b/i.test(headAscii) && !/\bfacet\s+normal\b/i.test(headAscii)) {
+      const view = new DataView(buffer, bytes.byteOffset, bytes.byteLength);
+      const declaredFaces = view.getUint32(80, true);
+      const expectedBinaryBytes = 84 + declaredFaces * 50;
+      if (declaredFaces > 0 && bytes.byteLength > expectedBinaryBytes) {
+        stlBuffer = buffer.slice(0, expectedBinaryBytes);
+      } else if (declaredFaces > 0 && bytes.byteLength < expectedBinaryBytes) {
+        throw new Error('Incomplete or truncated binary STL file.');
+      }
+    }
+  }
+
+  let geometry = loader.parse(stlBuffer);
   if (geometry && geometry.index) {
     const nonIndexed = geometry.toNonIndexed();
     geometry.dispose();

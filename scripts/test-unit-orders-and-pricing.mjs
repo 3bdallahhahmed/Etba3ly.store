@@ -3,6 +3,9 @@ import {
   calculateOrderQuote,
   DEFAULT_PRICING_SETTINGS,
   DEFAULT_MATERIAL_RATES,
+  DEFAULT_SHIPPING_ZONES,
+  normalizeShippingZones,
+  resolveShippingZone,
   makeFilamentKey,
   normalizeMaterialKey,
   resolveMaterialRateEntry,
@@ -12,8 +15,24 @@ import {
 } from '../src/utils/pricingEngine.js';
 import {
   getCleanCustomerNotes,
-  setCustomerNotesInNotes
+  setCustomerNotesInNotes,
+  getShippingDetailsFromOrder,
+  setShippingDetailsInNotes,
+  getCartItemsFromOrder,
+  setCartItemsInNotes
 } from '../src/utils/orderNotes.js';
+import {
+  addStoreItemToCart,
+  addCustomPrintGroupToCart,
+  calculateCartTotals
+} from '../src/utils/cartUtils.js';
+import {
+  calculateMeshMetrics,
+  estimatePrintMetrics,
+  analyzeMeshIntegrity,
+  computeFitToBedScalePercent,
+  UNIT_FACTORS
+} from '../src/slicer/slicerEngine.js';
 
 console.log('Running Comprehensive Unit & Regression Tests...\n');
 
@@ -77,13 +96,17 @@ console.log('Running Comprehensive Unit & Regression Tests...\n');
     shippingZoneKey: 'alexandria'
   });
   // 20 * 3.5 = 70. Shipping minimum applies to manufacturing subtotal (150 EGP)
-  // Packaging fee: 25, Shipping fee (Alexandria): 55 -> Customer Total = 150 + 25 + 55 = 230 EGP
+  // Transparent zone delivery fee: packaging_fee default = 0, Alexandria = 55 -> Customer Total = 150 + 55 = 205 EGP
   assert.strictEqual(shipQuote.manufacturingSubtotal, 150, 'Manufacturing subtotal must meet shipping minimum of 150 EGP');
-  assert.strictEqual(shipQuote.customerTotal, 230, 'Customer total must be 230 EGP (150 manufacturing + 25 packaging + 55 shipping)');
+  assert.strictEqual(shipQuote.packagingFee, 0, 'Default packaging fee must be 0 for transparent zone pricing');
+  assert.strictEqual(shipQuote.shippingFee, 55, 'Alexandria shipping fee must be 55 EGP');
+  assert.strictEqual(shipQuote.customerTotal, 205, 'Customer total must be 205 EGP (150 manufacturing + 55 shipping)');
+  assert.strictEqual(shipQuote.depositRequired, 75, 'Deposit must be 50% of items subtotal (75 EGP)');
+  assert.strictEqual(shipQuote.remainingBalance, 130, 'Remaining balance must be remaining 50% (75) + shipping (55) = 130 EGP');
   // Direct cost: 20g * 0.66 (13.2) + 10 packaging = 23.2 EGP
   assert.strictEqual(shipQuote.costs.totalDirectCosts, 23.2, 'Direct costs must be material + packaging');
 
-  console.log('[PASS] Pricing Engine: Shipping minimum and packaging direct cost');
+  console.log('[PASS] Pricing Engine: Shipping minimum, transparent zone fee, and deposit split');
 }
 
 // 5. Admin Dashboard Helper Functions (Testing Graceful Legacy Fallbacks)
@@ -437,6 +460,160 @@ console.log('Running Comprehensive Unit & Regression Tests...\n');
   assert.strictEqual(shippingQuoteStale.manufacturingSubtotal, 150, 'Shipping orders must still respect shipping_minimum 150 EGP');
 
   console.log('[PASS] Filament Catalog & Pricing: Keying, round-trip, precedence, sanitization, resolution, and pickup floor verified');
+}
+
+// 10. Editable Shipping Zones (no dorm shipping)
+{
+  assert.strictEqual(DEFAULT_SHIPPING_ZONES.campus_dorm, undefined, 'Dorm shipping must not exist in defaults');
+  const normalizedWithDorm = normalizeShippingZones({
+    campus_dorm: { key: 'campus_dorm', name: 'Dorm', cost: 20, enabled: true },
+    alexandria: { key: 'alexandria', name: 'Alexandria Metro', cost: 65, enabled: true },
+    cairo_giza: { key: 'cairo_giza', name: 'Cairo / Giza', cost: 90, enabled: false }
+  });
+  assert.strictEqual(normalizedWithDorm.campus_dorm, undefined, 'normalizeShippingZones must drop campus_dorm');
+  assert.strictEqual(normalizedWithDorm.alexandria.name, 'Alexandria Metro');
+  assert.strictEqual(normalizedWithDorm.alexandria.cost, 65);
+  assert.strictEqual(resolveShippingZone(normalizedWithDorm, 'cairo_giza').key, 'alexandria', 'Disabled zone must fall back to first enabled zone');
+
+  const customZoneQuote = calculateOrderQuote({
+    items: [{ weightGrams: 50, printHours: 1.5, materialKey: 'pla' }],
+    deliveryMode: 'shipping',
+    shippingZoneKey: 'alexandria',
+    customShippingZones: normalizedWithDorm
+  });
+  assert.strictEqual(customZoneQuote.shippingFee, 65, 'Edited zone fee must propagate into quote');
+  assert.strictEqual(customZoneQuote.customerTotal, 175 + 65);
+
+  console.log('[PASS] Shipping Zones: No dorm delivery, live editing, disabled fallback, and quote propagation verified');
+}
+
+// 11. Shipping & Cart Note Tag Round-Trips + Zero Leak in Clean Notes
+{
+  let notes = setShippingDetailsInNotes('Call before arrival', {
+    mode: 'shipping',
+    zoneKey: 'alexandria',
+    zoneName: 'Alexandria',
+    shippingFee: 55,
+    address: 'Smouha - 14 El-Horreya St [Gate B]'
+  });
+  notes = setCartItemsInNotes(notes, [
+    { kind: 'store', name: 'Collapsible Katana', qty: 2, unitPrice: 350, summary: 'Blue / Black' },
+    { kind: 'custom', name: 'Bracket', qty: 1, unitPrice: 120, summary: 'PLA · 34g' }
+  ]);
+  const ship = getShippingDetailsFromOrder({ notes });
+  assert.strictEqual(ship.mode, 'shipping');
+  assert.strictEqual(ship.zoneKey, 'alexandria');
+  assert.strictEqual(ship.zoneName, 'Alexandria');
+  assert.strictEqual(ship.shippingFee, 55);
+  assert.strictEqual(ship.address, 'Smouha - 14 El-Horreya St (Gate B)');
+
+  const cartLines = getCartItemsFromOrder({ notes });
+  assert.strictEqual(cartLines.length, 2);
+  assert.strictEqual(cartLines[0].n, 'Collapsible Katana');
+  assert.strictEqual(cartLines[0].q, 2);
+  assert.strictEqual(cartLines[1].t, 'c');
+
+  assert.strictEqual(getCleanCustomerNotes({ notes }), 'Call before arrival', 'All shipping/cart tags must strip cleanly');
+  console.log('[PASS] Order Notes: Shipping details, cart serialization, and clean customer notes verified');
+}
+
+// 12. Unified Shopping Cart Totals & Merging
+{
+  let cart = [];
+  cart = addStoreItemToCart(cart, { productId: 'katana', name: 'Collapsible Katana', qty: 1, unitPrice: 350, colorSummary: 'Blue / Black', optionLines: ['Size: Large'] });
+  cart = addStoreItemToCart(cart, { productId: 'katana', name: 'Collapsible Katana', qty: 1, unitPrice: 350, colorSummary: 'Blue / Black', optionLines: ['Size: Large'] });
+  assert.strictEqual(cart.length, 1, 'Identical store variants must merge');
+  assert.strictEqual(cart[0].qty, 2);
+
+  cart = addCustomPrintGroupToCart(cart, { name: 'Motor Mount', totalPrice: 140, weightGrams: 40, printHours: 1.5, material: 'PETG', color: 'Black' });
+  assert.strictEqual(cart.length, 2);
+
+  const totals = calculateCartTotals(cart, { mode: 'shipping', zoneKey: 'cairo_giza' }, DEFAULT_SHIPPING_ZONES);
+  // Items subtotal: 700 + 140 = 840; Cairo/Giza = 75 -> Grand Total = 915
+  // 50% deposit on items subtotal = 420; Remaining due on delivery = 420 + 75 = 495
+  assert.strictEqual(totals.itemsSubtotal, 840);
+  assert.strictEqual(totals.shippingFee, 75);
+  assert.strictEqual(totals.grandTotal, 915);
+  assert.strictEqual(totals.depositRequired, 420);
+  assert.strictEqual(totals.remainingBalance, 495);
+  assert.strictEqual(totals.totalWeightGrams, 40);
+  console.log('[PASS] Cart Utils: Variant merging, combined subtotal, zone shipping, and 50% items deposit verified');
+}
+
+// 13. STL Scaling, Bed Fit (256mm) & Mesh Integrity Checks
+{
+  function makeMockGeometry(tris) {
+    const data = new Float32Array(tris.length * 9);
+    let idx = 0;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (const [a, b, c] of tris) {
+      for (const p of [a, b, c]) {
+        data[idx++] = p[0]; data[idx++] = p[1]; data[idx++] = p[2];
+        if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0];
+        if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1];
+        if (p[2] < minZ) minZ = p[2]; if (p[2] > maxZ) maxZ = p[2];
+      }
+    }
+    return {
+      boundingBox: { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } },
+      computeBoundingBox() {},
+      attributes: {
+        position: {
+          count: tris.length * 3,
+          getX: (i) => data[i * 3],
+          getY: (i) => data[i * 3 + 1],
+          getZ: (i) => data[i * 3 + 2]
+        }
+      }
+    };
+  }
+
+  // Unit cube 2x2x2 with outward-facing CCW winding
+  const p = [
+    [0,0,0],[2,0,0],[2,2,0],[0,2,0],
+    [0,0,2],[2,0,2],[2,2,2],[0,2,2]
+  ];
+  const cubeTris = [
+    [p[0],p[2],p[1]], [p[0],p[3],p[2]], // -Z
+    [p[4],p[5],p[6]], [p[4],p[6],p[7]], // +Z
+    [p[0],p[1],p[5]], [p[0],p[5],p[4]], // -Y
+    [p[3],p[6],p[2]], [p[3],p[7],p[6]], // +Y
+    [p[0],p[4],p[7]], [p[0],p[7],p[3]], // -X
+    [p[1],p[2],p[6]], [p[1],p[6],p[5]]  // +X
+  ];
+  const cube = makeMockGeometry(cubeTris);
+
+  const healthWatertight = analyzeMeshIntegrity(cube);
+  assert.strictEqual(healthWatertight.isWatertight, true, 'Closed outward cube must be watertight');
+  assert.strictEqual(healthWatertight.openEdges, 0);
+  assert.strictEqual(healthWatertight.hasZeroOrNegativeVolume, false);
+
+  const openCube = makeMockGeometry(cubeTris.slice(0, 11));
+  const healthOpen = analyzeMeshIntegrity(openCube);
+  assert.strictEqual(healthOpen.isWatertight, false, 'Cube missing a face must flag open edges');
+  assert.ok(healthOpen.openEdges > 0);
+
+  const invertedCube = makeMockGeometry(cubeTris.map(([a, b, c]) => [a, c, b]));
+  const healthInverted = analyzeMeshIntegrity(invertedCube);
+  assert.strictEqual(healthInverted.hasZeroOrNegativeVolume, true, 'Inverted cube must flag negative volume');
+
+  // Unit conversion: 2mm cube -> in (25.4x) = 50.8mm cube
+  const mIn = calculateMeshMetrics(cube, UNIT_FACTORS.in);
+  assert.strictEqual(mIn.width, 50.8);
+  assert.strictEqual(mIn.depth, 50.8);
+  assert.strictEqual(mIn.height, 50.8);
+
+  // Bed fit: 2mm cube scaled 150x = 300mm -> exceeds 256mm bed
+  const estOversize = estimatePrintMetrics(cube, { scaleFactor: 150 });
+  assert.strictEqual(estOversize.fitsBed, false, '300mm cube must fail 256mm bed check');
+  assert.strictEqual(estOversize.exceededAxes.x, true);
+
+  const fitPct = computeFitToBedScalePercent(2, 2, 2, 'mm');
+  const estFit = estimatePrintMetrics(cube, { scaleFactor: fitPct / 100 });
+  assert.strictEqual(estFit.fitsBed, true, 'Fit-to-256mm scale must pass bed check');
+
+  console.log('[PASS] Slicer Engine: Unit scaling, 256mm bed check, fit helper, and mesh integrity verified');
 }
 
 console.log('\nALL UNIT AND REGRESSION TESTS COMPLETED SUCCESSFULLY.');

@@ -525,7 +525,107 @@ export function rotateModelOnBed(geometry, axis = "x", angle = -Math.PI / 2) {
 //   Z = depth (front-to-back on bed: 0-256mm, Slicer Y)
 //   Y = height (vertical Z-height above bed: 0-256mm, Slicer Z)
 // ============================================================================
-export function calculateMeshMetrics(geometry) {
+export const UNIT_FACTORS = {
+  mm: 1,
+  cm: 10,
+  in: 25.4
+};
+
+/**
+ * Inspects an STL/3MF BufferGeometry for zero/negative signed volume,
+ * open boundary edges, and non-manifold edges (edges shared by > 2 triangles).
+ * Safe on unindexed geometries using quantized vertex keys.
+ */
+export function analyzeMeshIntegrity(geometry) {
+  if (!geometry || !geometry.attributes || !geometry.attributes.position) {
+    return {
+      isWatertight: false,
+      openEdges: 0,
+      nonManifoldEdges: 0,
+      signedVolumeMm3: 0,
+      hasZeroOrNegativeVolume: true,
+      checkedEdges: false,
+      triangles: 0
+    };
+  }
+
+  const pos = geometry.attributes.position;
+  const triangles = Math.floor(pos.count / 3);
+  let signedVolumeMm3 = 0;
+
+  for (let i = 0; i < pos.count; i += 3) {
+    const ax = pos.getX(i), ay = pos.getY(i), az = pos.getZ(i);
+    const bx = pos.getX(i + 1), by = pos.getY(i + 1), bz = pos.getZ(i + 1);
+    const cx = pos.getX(i + 2), cy = pos.getY(i + 2), cz = pos.getZ(i + 2);
+    signedVolumeMm3 += (
+      ax * (by * cz - cy * bz) -
+      ay * (bx * cz - cx * bz) +
+      az * (bx * cy - cx * by)
+    ) / 6.0;
+  }
+
+  const hasZeroOrNegativeVolume = !Number.isFinite(signedVolumeMm3) || signedVolumeMm3 <= 0.001;
+
+  // Fast edge-manifold check capped at 250k triangles to avoid blocking the main thread on giant scans
+  let openEdges = 0;
+  let nonManifoldEdges = 0;
+  let checkedEdges = false;
+
+  if (triangles > 0 && triangles <= 250000) {
+    checkedEdges = true;
+    const edgeCounts = new Map();
+    const q = (v) => Math.round(v * 1000);
+    const addEdge = (x1, y1, z1, x2, y2, z2) => {
+      const k1 = `${q(x1)},${q(y1)},${q(z1)}`;
+      const k2 = `${q(x2)},${q(y2)},${q(z2)}`;
+      if (k1 === k2) return;
+      const edgeKey = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
+      edgeCounts.set(edgeKey, (edgeCounts.get(edgeKey) || 0) + 1);
+    };
+
+    for (let i = 0; i < pos.count; i += 3) {
+      const ax = pos.getX(i), ay = pos.getY(i), az = pos.getZ(i);
+      const bx = pos.getX(i + 1), by = pos.getY(i + 1), bz = pos.getZ(i + 1);
+      const cx = pos.getX(i + 2), cy = pos.getY(i + 2), cz = pos.getZ(i + 2);
+      addEdge(ax, ay, az, bx, by, bz);
+      addEdge(bx, by, bz, cx, cy, cz);
+      addEdge(cx, cy, cz, ax, ay, az);
+    }
+
+    for (const count of edgeCounts.values()) {
+      if (count === 1) openEdges += 1;
+      else if (count > 2) nonManifoldEdges += 1;
+    }
+  }
+
+  return {
+    isWatertight: checkedEdges ? (openEdges === 0 && nonManifoldEdges === 0) : true,
+    openEdges,
+    nonManifoldEdges,
+    signedVolumeMm3: Math.round(signedVolumeMm3 * 1000) / 1000,
+    hasZeroOrNegativeVolume,
+    checkedEdges,
+    triangles
+  };
+}
+
+/**
+ * Computes the uniform scale percentage needed so a part fits inside the printer bed
+ * with a small margin while preserving its selected unit factor.
+ */
+export function computeFitToBedScalePercent(baseWidth, baseDepth, baseHeight, unit = 'mm', bed = { x: 256, y: 256, z: 256 }) {
+  const unitFactor = UNIT_FACTORS[unit] || 1;
+  const w = Math.max(0.001, Number(baseWidth) || 0) * unitFactor;
+  const d = Math.max(0.001, Number(baseDepth) || 0) * unitFactor;
+  const h = Math.max(0.001, Number(baseHeight) || 0) * unitFactor;
+  const marginBed = { x: bed.x - 0.5, y: bed.y - 0.5, z: bed.z - 0.5 };
+  const ratioNormal = Math.min(marginBed.x / w, marginBed.y / d, marginBed.z / h);
+  const ratioRotated = Math.min(marginBed.x / d, marginBed.y / w, marginBed.z / h);
+  const bestRatio = Math.max(ratioNormal, ratioRotated);
+  return Math.max(1, Math.floor(bestRatio * 1000) / 10);
+}
+
+export function calculateMeshMetrics(geometry, scaleFactor = 1.0) {
   if (!geometry || !geometry.attributes || !geometry.attributes.position) {
     return {
       volumeCm3: 0,
@@ -540,16 +640,27 @@ export function calculateMeshMetrics(geometry) {
       width: 0,
       depth: 0,
       height: 0,
+      rawWidth: 0,
+      rawDepth: 0,
+      rawHeight: 0,
+      scaleFactor: 1,
+      signedVolumeMm3: 0,
       triangles: 0
     };
   }
 
+  const s = Number.isFinite(Number(scaleFactor)) && Number(scaleFactor) > 0 ? Number(scaleFactor) : 1.0;
+
   geometry.computeBoundingBox();
   const bbox = geometry.boundingBox;
-  const minY = bbox ? bbox.min.y : 0;
-  const width = Math.max(0.1, bbox ? (bbox.max.x - bbox.min.x) : 0.1);   // X width (mm)
-  const depth = Math.max(0.1, bbox ? (bbox.max.z - bbox.min.z) : 0.1);   // Y depth on bed (mm)
-  const height = Math.max(0.1, bbox ? (bbox.max.y - bbox.min.y) : 0.1);  // Z vertical height (mm)
+  const rawWidth = Math.max(0.01, bbox ? (bbox.max.x - bbox.min.x) : 0.01);
+  const rawDepth = Math.max(0.01, bbox ? (bbox.max.z - bbox.min.z) : 0.01);
+  const rawHeight = Math.max(0.01, bbox ? (bbox.max.y - bbox.min.y) : 0.01);
+
+  const minY = (bbox ? bbox.min.y : 0) * s;
+  const width = Math.max(0.1, rawWidth * s);   // X width (mm)
+  const depth = Math.max(0.1, rawDepth * s);   // Y depth on bed (mm)
+  const height = Math.max(0.1, rawHeight * s); // Z vertical height (mm)
 
   const pos = geometry.attributes.position;
   let signedVolumeMm3 = 0;
@@ -565,9 +676,9 @@ export function calculateMeshMetrics(geometry) {
   const bedToleranceMm = 0.20;
 
   for (let i = 0; i < pos.count; i += 3) {
-    const ax = pos.getX(i), ay = pos.getY(i), az = pos.getZ(i);
-    const bx = pos.getX(i + 1), by = pos.getY(i + 1), bz = pos.getZ(i + 1);
-    const cx = pos.getX(i + 2), cy = pos.getY(i + 2), cz = pos.getZ(i + 2);
+    const ax = pos.getX(i) * s, ay = pos.getY(i) * s, az = pos.getZ(i) * s;
+    const bx = pos.getX(i + 1) * s, by = pos.getY(i + 1) * s, bz = pos.getZ(i + 1) * s;
+    const cx = pos.getX(i + 2) * s, cy = pos.getY(i + 2) * s, cz = pos.getZ(i + 2) * s;
 
     // 1. Exact signed tetrahedron volume (divergence theorem)
     signedVolumeMm3 += (
@@ -630,6 +741,11 @@ export function calculateMeshMetrics(geometry) {
     width: Math.round(width * 10) / 10,
     depth: Math.round(depth * 10) / 10,
     height: Math.round(height * 10) / 10,
+    rawWidth: Math.round(rawWidth * 100) / 100,
+    rawDepth: Math.round(rawDepth * 100) / 100,
+    rawHeight: Math.round(rawHeight * 100) / 100,
+    scaleFactor: s,
+    signedVolumeMm3: Math.round(signedVolumeMm3 * 1000) / 1000,
     volumeCm3: Math.round(volumeCm3 * 1000) / 1000,
     bboxVolumeCm3: Math.round(bboxVolumeCm3 * 100) / 100,
     surfaceAreaCm2: Math.round(surfaceAreaCm2 * 100) / 100,
@@ -731,7 +847,10 @@ function collectScanlineCrossings(py, segments, outX) {
 //     interface layers at 0.6mm / 70% density) when enableSupports is true
 // ============================================================================
 export function estimatePrintMetrics(geometry, settings = {}) {
-  const metrics = calculateMeshMetrics(geometry);
+  const scaleFactor = Number.isFinite(Number(settings.scaleFactor)) && Number(settings.scaleFactor) > 0
+    ? Number(settings.scaleFactor)
+    : 1.0;
+  const metrics = calculateMeshMetrics(geometry, scaleFactor);
   const printer = PRINTER_PROFILES[settings.printerId] || PRINTER_PROFILES.centauri_carbon;
 
   // 1. Resolve Material & Density
@@ -911,19 +1030,24 @@ export function estimatePrintMetrics(geometry, settings = {}) {
     : Math.ceil(totalWeightGrams * activePricePerGram);
   const totalPrice = settings.deliveryMode === "shipping" ? quote.customerTotal : quotedPrice;
 
-  // 7. Build Envelope Validation (256 x 256 x 256 mm)
+  // 7. Build Envelope Validation (256 x 256 x 256 mm, allowing 90 deg XY rotation)
   const isMultiPlate = Boolean(geometry?.userData?.isMultiPlate);
   const plateCount = Number(geometry?.userData?.plateCount) || 1;
+  const fitsNormalXY = metrics.width <= printer.bed.x && metrics.depth <= printer.bed.y;
+  const fitsRotatedXY = metrics.depth <= printer.bed.x && metrics.width <= printer.bed.y;
+  const fitsBedZ = metrics.height <= printer.bed.z;
   const fitsBed = geometry?.userData?.fitsBedOverride !== undefined
     ? Boolean(geometry.userData.fitsBedOverride)
-    : Boolean(
-        metrics.width <= printer.bed.x &&
-        metrics.depth <= printer.bed.y &&
-        metrics.height <= printer.bed.z
-      );
+    : Boolean((fitsNormalXY || fitsRotatedXY) && fitsBedZ);
+  const exceededAxes = {
+    x: metrics.width > printer.bed.x,
+    y: metrics.depth > printer.bed.y,
+    z: metrics.height > printer.bed.z
+  };
 
   return {
     metrics,
+    scaleFactor,
     modelWeightGrams,
     supportWeightGrams,
     totalWeightGrams,
@@ -948,6 +1072,7 @@ export function estimatePrintMetrics(geometry, settings = {}) {
     extrusionWidth,
     infillPercent,
     fitsBed,
+    exceededAxes,
     isMultiPlate,
     plateCount,
     printerBed: printer.bed

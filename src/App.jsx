@@ -2,6 +2,8 @@ import AdminDashboard from "./components/AdminDashboard";
 import FloatingWhatsAppButton from "./components/FloatingWhatsAppButton";
 import OrderFlow from "./components/OrderFlow";
 import StoreView from "./components/StoreView";
+import CartDrawer from "./components/CartDrawer";
+import { createInitialDeliveryState, validateDeliveryState } from "./utils/deliveryUtils";
 import EntryChoices from "./components/EntryChoices";
 import { normalizeStoreConfig } from "./data/storeProducts";
 import { buildWhatsAppUrl } from "./utils/whatsapp";
@@ -9,16 +11,27 @@ import {
   calculateOrderQuote,
   DEFAULT_PRICING_SETTINGS,
   DEFAULT_MATERIAL_RATES,
+  normalizeShippingZones,
+  resolveShippingZone,
   parseFilamentCatalog,
   resolveMaterialRateEntry,
   sanitizeFilamentName
 } from "./utils/pricingEngine";
+import {
+  addStoreItemToCart,
+  addCustomPrintGroupToCart,
+  updateCartItemQty,
+  removeCartItem,
+  getCartItemCount,
+  saveCartToStorage,
+  loadCartFromStorage
+} from "./utils/cartUtils";
 import React, { useState, useEffect, useRef, Suspense, useMemo, useCallback } from "react";
 import { createClient } from "@supabase/supabase-js";
 import { Canvas, useFrame } from "@react-three/fiber";
 import { Environment, Float, Html, useProgress, useGLTF, useEnvironment } from "@react-three/drei";
 import * as THREE from "three";
-import { estimatePrintMetrics } from "./slicer/slicerEngine.js";
+import { estimatePrintMetrics, analyzeMeshIntegrity, UNIT_FACTORS } from "./slicer/slicerEngine.js";
 import { parseAndOrientModelFile, renderStlThumbnail } from "./slicer/stlThumbnail.js";
 import { processPartImageFile } from "./utils/partImageProcessor.js";
 import { upscaleImageFile } from "./utils/imageUpscaler.js";
@@ -26,8 +39,19 @@ import {
   getCleanCustomerNotes,
   getDeliveryModeFromOrder,
   formatDeliveryMode,
-  normalizeDeliveryMode
+  normalizeDeliveryMode,
+  getShippingDetailsFromOrder,
+  setShippingDetailsInNotes,
+  getCartItemsFromOrder,
+  setCartItemsInNotes,
+  sanitizeTagValue
 } from "./utils/orderNotes.js";
+import {
+  isOrderDoneStatus,
+  getOrderCompletedDate,
+  parseOrderTimestamp
+} from "./utils/orderTimestamps.js";
+import { cleanupOrderAdminNotesForOrders } from "./utils/orderAdminNotes.js";
 import {
   extractSiteConfigMeta,
   stripSiteConfigMeta,
@@ -1129,6 +1153,20 @@ export default function App() {
   const [orderLayerHeight, setOrderLayerHeight] = useState(0.20);
   const [orderNozzle, setOrderNozzle] = useState(0.40);
 
+  // Unified Shopping Cart & Structured Delivery State
+  const [cartItems, setCartItems] = useState(() => loadCartFromStorage());
+  const [isCartOpen, setIsCartOpen] = useState(false);
+  const shippingZones = useMemo(
+    () => normalizeShippingZones(config?.pricing_config?.shipping_zones),
+    [config?.pricing_config?.shipping_zones]
+  );
+  const [deliveryState, setDeliveryState] = useState(() => createInitialDeliveryState());
+  const totalCartCount = useMemo(() => getCartItemCount(cartItems), [cartItems]);
+
+  useEffect(() => {
+    saveCartToStorage(cartItems);
+  }, [cartItems]);
+
   const activeOrderRate = useMemo(() => {
     const baseR = parseFloat(config.price_per_gram) || 3.5;
     return resolveMaterialRateEntry(materialRates, newOrder.material || "pla", baseR).selling_rate;
@@ -1143,11 +1181,17 @@ export default function App() {
       if ((item.kind !== "stl" && item.kind !== "3mf") || !item.geometry) {
         return { id: item.id, estimate: null };
       }
+      const unitFactor = UNIT_FACTORS[item.unit || "mm"] || 1;
+      const scalePct = Number.isFinite(Number(item.scalePercent)) && Number(item.scalePercent) > 0
+        ? Number(item.scalePercent)
+        : 100;
+      const scaleFactor = unitFactor * (scalePct / 100);
       const estimate = estimatePrintMetrics(item.geometry, {
         infillPercent: orderInfill,
         layerHeight: orderLayerHeight,
         nozzleSize: orderNozzle || (orderLayerHeight <= 0.10 ? 0.20 : 0.40),
         enableSupports,
+        scaleFactor,
         materialKey: newOrder.material || "pla",
         pricePerGram: activeOrderRate,
         materialRates,
@@ -1196,14 +1240,26 @@ export default function App() {
     const totalSeconds = stlCount > 0 ? Math.ceil(totalModelSeconds + 90) : 0;
     const microThreshold = parseFloat(config.micro_order_weight_threshold) || 17.0;
     const microFlatPrice = parseFloat(config.micro_order_flat_price) || 50.0;
+    const shippingMinimum = parseFloat(config.shipping_minimum) || 150.0;
+    const activeDeliveryMode = deliveryState?.mode === "shipping" ? "shipping" : "pickup";
+    const shippingZone = activeDeliveryMode === "shipping" ? resolveShippingZone(shippingZones, deliveryState?.zoneKey) : null;
+    const shippingFee = activeDeliveryMode === "shipping" && shippingZone ? (Number(shippingZone.cost) || 0) : 0;
+    const deliveryAddress = activeDeliveryMode === "shipping"
+      ? [String(deliveryState?.area || "").trim(), String(deliveryState?.street || "").trim()].filter(Boolean).join(" - ")
+      : "";
     const hasSlicedWeight = totalWeightGrams > 0;
     const isMicroOrder = hasSlicedWeight && totalWeightGrams < microThreshold;
-    const estimatedTotal = hasSlicedWeight
+    const itemsSubtotal = hasSlicedWeight
       ? (isMicroOrder ? microFlatPrice : Math.ceil(totalWeightGrams * activeOrderRate))
       : 0;
-    const depositRequired = Math.ceil(estimatedTotal * 0.5);
-    const remainingBalance = Math.max(0, estimatedTotal - depositRequired);
+    const grandTotal = itemsSubtotal + shippingFee;
+    const estimatedTotal = itemsSubtotal;
+    // 50% deposit on items subtotal; remaining 50% + delivery fee due on delivery
+    const depositRequired = Math.ceil(itemsSubtotal * 0.5);
+    const remainingBalance = Math.max(0, grandTotal - depositRequired);
     const hasLink = Boolean((newOrder.fileLink || "").trim());
+    const hasOversizePart = itemEstimates.some((e) => e?.estimate && e.estimate.fitsBed === false);
+    const hasMeshWarning = orderItems.some((it) => it.meshHealth && (!it.meshHealth.isWatertight || it.meshHealth.hasZeroOrNegativeVolume));
 
     return {
       totalPieces,
@@ -1214,15 +1270,24 @@ export default function App() {
       activeRate: activeOrderRate,
       microThreshold,
       microFlatPrice,
+      shippingMinimum,
+      deliveryMode: activeDeliveryMode,
+      shippingZone,
+      shippingFee,
+      deliveryAddress,
       hasSlicedWeight,
       isMicroOrder,
+      itemsSubtotal,
       estimatedTotal,
+      grandTotal,
       depositRequired,
       remainingBalance,
+      hasOversizePart,
+      hasMeshWarning,
       hasPendingQuoteItems: archiveCount > 0 || unparsedModelCount > 0 || hasLink,
       firstDims
     };
-  }, [orderItems, itemEstimates, enableSupports, config.micro_order_weight_threshold, config.micro_order_flat_price, activeOrderRate, newOrder.fileLink]);
+  }, [orderItems, itemEstimates, enableSupports, config.micro_order_weight_threshold, config.micro_order_flat_price, config.shipping_minimum, activeOrderRate, deliveryState, shippingZones, newOrder.fileLink]);
 
   useEffect(() => {
     if (orderItems.length === 0) return;
@@ -1929,7 +1994,20 @@ export default function App() {
           const modelKind = lower.endsWith(".3mf") ? "3mf" : "stl";
           try {
             const geometry = await parseAndOrientModelFile(file);
-            const thumbnail = renderStlThumbnail(geometry, activeColor);
+            geometry.computeBoundingBox();
+            const bb = geometry.boundingBox;
+            const rawDims = bb ? {
+              width: Math.max(0.01, Math.round((bb.max.x - bb.min.x) * 100) / 100),
+              depth: Math.max(0.01, Math.round((bb.max.z - bb.min.z) * 100) / 100),
+              height: Math.max(0.01, Math.round((bb.max.y - bb.min.y) * 100) / 100)
+            } : null;
+            const meshHealth = analyzeMeshIntegrity(geometry);
+            let thumbnail = null;
+            try {
+              thumbnail = renderStlThumbnail(geometry, activeColor);
+            } catch (thumbErr) {
+              console.warn("WebGL thumbnail skipped; keeping parsed 3D geometry for instant slicing:", thumbErr);
+            }
             parsedEntries.push({
               id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
               file,
@@ -1937,6 +2015,10 @@ export default function App() {
               size: file.size,
               kind: modelKind,
               quantity: 1,
+              unit: "mm",
+              scalePercent: 100,
+              rawDims,
+              meshHealth,
               geometry,
               thumbnail,
               thumbColor: activeColor,
@@ -2034,6 +2116,92 @@ export default function App() {
     setOrderItems((prev) =>
       prev.map((item) => (item.id === itemId ? { ...item, quantity: clamped } : item))
     );
+  }
+
+  function handleUpdateItemTransform(itemId, patch = {}) {
+    setOrderItems((prev) =>
+      prev.map((item) => {
+        if (item.id !== itemId) return item;
+        return {
+          ...item,
+          ...(patch.unit ? { unit: patch.unit } : {}),
+          ...(patch.scalePercent !== undefined ? { scalePercent: Number(patch.scalePercent) || 100 } : {})
+        };
+      })
+    );
+  }
+
+  function handleAddStoreItemToCart(storeItem) {
+    setCartItems((prev) => addStoreItemToCart(prev, storeItem));
+    setIsCartOpen(true);
+    addToast(`Added ${storeItem.name} to cart`, "success");
+  }
+
+  function handleAddCustomToCart() {
+    if (orderItems.length === 0 && !(newOrder.fileLink || "").trim()) {
+      addToast("Add at least one 3D model or link first.", "error");
+      return;
+    }
+    const firstBase = orderItems[0]?.name ? orderItems[0].name.replace(/\.[^.]+$/, "") : "Custom 3D Print";
+    const groupName = orderItems.length > 1
+      ? `${firstBase} + ${orderItems.length - 1} more`
+      : orderItems.length === 1
+      ? (orderItems[0].quantity > 1 ? `${firstBase} (x${orderItems[0].quantity})` : firstBase)
+      : "Online 3D Model Link";
+
+    const partsMeta = orderItems.map((it, idx) => {
+      const est = itemEstimates[idx]?.estimate;
+      const dims = est?.metrics;
+      return {
+        name: it.name,
+        qty: it.quantity,
+        unit: it.unit || "mm",
+        scalePercent: it.scalePercent || 100,
+        dims: dims ? `${dims.width}x${dims.depth}x${dims.height}mm` : "",
+        weightGrams: est ? Number(est.totalWeightGrams ?? est.weightGrams ?? 0) : 0,
+        oversize: est ? est.fitsBed === false : false,
+        meshWarn: it.meshHealth && (!it.meshHealth.isWatertight || it.meshHealth.hasZeroOrNegativeVolume)
+          ? (it.meshHealth.hasZeroOrNegativeVolume ? "degenerate" : "non_manifold")
+          : ""
+      };
+    });
+
+    const meshWarnFlag = partsMeta.find((p) => p.meshWarn)?.meshWarn || "";
+    const groupSummary = [
+      `${newOrder.material || "PLA"}`,
+      `${newOrder.color || "Standard"}`,
+      `${orderSummary.totalPieces} pc${orderSummary.totalPieces === 1 ? "" : "s"}`,
+      orderSummary.hasSlicedWeight ? `${orderSummary.totalWeightGrams.toFixed(1)} g` : "Pending quote"
+    ].join(" · ");
+
+    setCartItems((prev) =>
+      addCustomPrintGroupToCart(prev, {
+        name: groupName,
+        totalPrice: orderSummary.itemsSubtotal,
+        weightGrams: orderSummary.totalWeightGrams,
+        modelWeightGrams: orderSummary.totalModelGrams,
+        supportWeightGrams: orderSummary.totalSupportGrams,
+        printHours: orderSummary.totalSeconds > 0 ? Number((orderSummary.totalSeconds / 3600).toFixed(2)) : 0,
+        material: newOrder.material || "PLA",
+        color: newOrder.color || "Standard",
+        tier: selectedTier,
+        layerHeight: orderLayerHeight,
+        infill: orderInfill,
+        enableSupports,
+        thumbnail: orderItems.find((i) => i.thumbnail)?.thumbnail || null,
+        fileLink: (newOrder.fileLink || "").trim(),
+        hasPendingQuote: orderSummary.hasPendingQuoteItems && !orderSummary.hasSlicedWeight,
+        oversize: orderSummary.hasOversizePart,
+        meshWarn: meshWarnFlag,
+        partsMeta,
+        files: orderItems.map((i) => i.file).filter(Boolean),
+        summary: groupSummary
+      })
+    );
+    handleClearItems();
+    setNewOrder((p) => ({ ...p, fileLink: "" }));
+    setIsCartOpen(true);
+    addToast(`Added ${groupName} to cart`, "success");
   }
 
   function handleRemoveItem(itemId) {
@@ -2170,41 +2338,22 @@ export default function App() {
       const printHours = orderSummary.totalSeconds > 0
         ? (orderSummary.totalSeconds / 3600)
         : (weightGrams > 0 ? (weightGrams / 35) : 0.2);
-      const deliveryMode = newOrder.deliveryMode || "pickup";
+      const delivCheck = validateDeliveryState(deliveryState, shippingZones);
+      const deliveryMode = delivCheck.mode;
       const referralCode = typeof window !== "undefined" ? (localStorage.getItem("etba3ly_referral") || null) : null;
 
       const baseRate = parseFloat(config.price_per_gram) || 3.5;
       const selectedMatName = newOrder.material || "PLA";
       const resolvedMat = resolveMaterialRateEntry(materialRates, selectedMatName, baseRate);
       const resolvedRate = resolvedMat.selling_rate;
-      const customMatsWithActiveRate = {
-        ...materialRates,
-        [resolvedMat.key]: {
-          ...(resolvedMat.entry || {}),
-          name: resolvedMat.entry?.name || selectedMatName,
-          selling_rate: resolvedRate,
-          cost: resolvedMat.cost
-        }
-      };
-
-      const quote = calculateOrderQuote({
-        items: [{ weightGrams, printHours, materialKey: selectedMatName }],
-        deliveryMode,
-        referralCode,
-        customMaterials: customMatsWithActiveRate,
-        customSettings: {
-          micro_order_weight_threshold: parseFloat(config.micro_order_weight_threshold) || 17,
-          micro_order_flat_price: parseFloat(config.micro_order_flat_price) || 50,
-          shipping_minimum: parseFloat(config.shipping_minimum) || 150
-        }
-      });
       const microThreshold = parseFloat(config.micro_order_weight_threshold) || 17.0;
       const microFlatPrice = parseFloat(config.micro_order_flat_price) || 50.0;
       const isMicro = weightGrams > 0 && weightGrams < microThreshold;
-      const calculatedTotal = deliveryMode === "shipping"
-        ? quote.customerTotal
-        : (weightGrams > 0 ? (isMicro ? microFlatPrice : Math.ceil(weightGrams * resolvedRate)) : 0);
-      const depositRequired = Math.ceil(calculatedTotal * 0.5);
+      const itemsSubtotal = weightGrams > 0 ? (isMicro ? microFlatPrice : Math.ceil(weightGrams * resolvedRate)) : 0;
+      const shippingFee = deliveryMode === "shipping" ? (Number(delivCheck.shippingFee) || 0) : 0;
+      const calculatedTotal = itemsSubtotal + shippingFee;
+      // 50% deposit on items subtotal; remaining 50% + shipping due on delivery
+      const depositRequired = Math.ceil(itemsSubtotal * 0.5);
       const remainingBalance = Math.max(0, calculatedTotal - depositRequired);
       const cleanNotes = (newOrder.notes || "").trim();
 
@@ -2231,13 +2380,24 @@ export default function App() {
         ? `${orderSummary.firstDims.width}x${orderSummary.firstDims.depth}x${orderSummary.firstDims.height}mm`
         : null;
 
+      const meshWarnType = orderItems.find((it) => it.meshHealth && (!it.meshHealth.isWatertight || it.meshHealth.hasZeroOrNegativeVolume))?.meshHealth;
+      const meshWarnTag = meshWarnType
+        ? `[MESH_WARN:${meshWarnType.hasZeroOrNegativeVolume ? "degenerate" : "non_manifold"}]`
+        : null;
+      const firstUnit = orderItems[0]?.unit || "mm";
+      const firstScale = orderItems[0]?.scalePercent || 100;
+
       const partsSummaryTag = orderItems.length > 0
         ? `[PARTS:${orderItems.map((it, idx) => {
             const est = itemEstimates[idx]?.estimate;
             const unitW = est ? Number(est.totalWeightGrams ?? est.weightGrams ?? 0) : 0;
             const lineW = Math.round(unitW * it.quantity * 100) / 100;
-            const safeName = String(it.name || 'model').replace(/\[/g, '(').replace(/\]/g, ')').replace(/\|/g, '-');
-            return `${safeName} x${it.quantity}${lineW > 0 ? ` (${lineW}g)` : ""}`;
+            const dStr = est?.metrics ? ` ${est.metrics.width}x${est.metrics.depth}x${est.metrics.height}mm` : "";
+            const uStr = (it.unit && it.unit !== "mm") || (it.scalePercent && it.scalePercent !== 100)
+              ? ` ${it.unit || "mm"} ${it.scalePercent || 100}%`
+              : "";
+            const safeName = sanitizeTagValue(it.name || "model").replace(/\|/g, "-");
+            return `${safeName} x${it.quantity}${lineW > 0 ? ` (${lineW}g${dStr}${uStr})` : ""}`;
           }).join(" | ")}]`
         : null;
 
@@ -2254,14 +2414,20 @@ export default function App() {
         `[SUPPORT_G:${supportWeightGrams.toFixed(2)}]`,
         `[TOTAL_G:${weightGrams.toFixed(2)}]`,
         orientedDimsStr ? `[DIM:${orientedDimsStr}]` : null,
-        `[DELIVERY:${deliveryMode || "pickup"}]`,
+        firstUnit !== "mm" ? `[UNIT:${firstUnit}]` : null,
+        firstScale !== 100 ? `[SCALE:${firstScale}%]` : null,
+        orderSummary.hasOversizePart ? `[OVERSIZE:yes]` : null,
+        meshWarnTag,
         `[DEPOSIT:${depositRequired || 0}]`,
         `[BALANCE:${remainingBalance || 0}]`,
-        `[HOURS:${(quote.totalPrintHours || quote.printTimeHours || (weightGrams > 0 ? Number((weightGrams / 35).toFixed(1)) : 0.5)).toFixed(1)}]`,
+        `[HOURS:${(printHours || (weightGrams > 0 ? Number((weightGrams / 35).toFixed(1)) : 0.5)).toFixed(1)}]`,
         referralCode ? `[REF:${referralCode}]` : null
       ].filter(Boolean).join(" ");
 
-      const fullNotes = `${cleanNotes ? cleanNotes + " " : ""}${dynamicTags}`.trim();
+      const fullNotes = setShippingDetailsInNotes(
+        `${cleanNotes ? cleanNotes + " " : ""}${dynamicTags}`.trim(),
+        delivCheck
+      );
 
       const payload = {
         name: newOrder.name,
@@ -2276,7 +2442,7 @@ export default function App() {
         status: "queued",
         priority: queuedOrdersCount,
         weightgrams: weightGrams,
-        pricepergram: Math.round((quote.materialCharge / (weightGrams || 1)) * 100) / 100,
+        pricepergram: Math.round(resolvedRate * 100) / 100,
         totalprice: calculatedTotal,
         delivery_mode: normalizeDeliveryMode(deliveryMode),
         tracking_code: trackingCode,
@@ -2898,20 +3064,34 @@ export default function App() {
   }
 
   async function handleUpdateOrderStatus(id, newStatus, printer) {
-    const updateData = { status: newStatus };
+    const nextIsDone = isOrderDoneStatus(newStatus);
     const order = orders.find(o => o.id === id);
+    const wasDone = isOrderDoneStatus(order?.status);
+    const existingCompleted = order ? getOrderCompletedDate(order) : null;
+    const completedIso = nextIsDone
+      ? (wasDone && existingCompleted ? existingCompleted.toISOString() : new Date().toISOString())
+      : null;
+
+    const updateData = {
+      status: newStatus,
+      completed_at: completedIso
+    };
     if (order) {
       if (newStatus === "printing" && printer) {
         updateData.notes = setPrinterInNotes(order.notes, printer);
-      } else if (newStatus !== "printing") {
-        // Clear printer assignment when leaving printing status
+      } else if (!nextIsDone && newStatus !== "printing") {
+        // Preserve printer assignment when completed so partner weekly grams stay attributed
         updateData.notes = setPrinterInNotes(order.notes, null);
       }
     }
     // Optimistic update: instantly reflect new status and printer notes
     setOrders(prev => prev.map(o => o.id === id ? { ...o, ...updateData } : o));
 
-    const { error } = await supabase.from("orders").update(updateData).eq("id", id);
+    let { error } = await supabase.from("orders").update(updateData).eq("id", id);
+    if (error && /completed_at|column|schema cache/i.test(error.message || "")) {
+      const { completed_at: _omitCompletedAt, ...fallbackData } = updateData;
+      ({ error } = await supabase.from("orders").update(fallbackData).eq("id", id));
+    }
     if (error) {
       addToast("Failed to update status: " + error.message, "error");
       fetchOrders();
@@ -2943,6 +3123,7 @@ export default function App() {
               }
             }
           }
+          await cleanupOrderAdminNotesForOrders(supabase, id);
           const { error } = await supabase.from("orders").delete().eq("id", id);
           if (error) {
             addToast("Delete failed: " + error.message, "error");
@@ -2999,12 +3180,13 @@ export default function App() {
   function exportCSV() {
     const escCsv = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
     const csvContent = "data:text/csv;charset=utf-8," 
-      + "ID,Name,Email,Phone,Order Name,Status,Material,Color,Weight,Total Price,Payment Status,Paid Amount,Notes,Tracking Code,Created At\n"
+      + "ID,Name,Email,Phone,Order Name,Status,Material,Color,Weight,Total Price,Payment Status,Paid Amount,Notes,Tracking Code,Created At,Completed At\n"
       + getSortedOrders().map(o => {
           const finalP = o.totalprice !== null && o.totalprice !== undefined ? o.totalprice : ((o.weightgrams || 0) * (config.price_per_gram || 0));
           const pay = getOrderPaymentInfo(o);
           const customerNote = getCleanCustomerNotes(o);
-          return `${escCsv(o.id)},${escCsv(o.name)},${escCsv(o.email)},${escCsv(o.phone)},${escCsv(o.ordername)},${escCsv(o.status)},${escCsv(o.material)},${escCsv(o.color)},${o.weightgrams || 0},${finalP},${escCsv(pay.status.toUpperCase())},${pay.paidAmount.toFixed(2)},${escCsv(customerNote)},${escCsv(o.tracking_code)},${escCsv(o.createdat)}`;
+          const completedIso = getOrderCompletedDate(o)?.toISOString() || "";
+          return `${escCsv(o.id)},${escCsv(o.name)},${escCsv(o.email)},${escCsv(o.phone)},${escCsv(o.ordername)},${escCsv(o.status)},${escCsv(o.material)},${escCsv(o.color)},${o.weightgrams || 0},${finalP},${escCsv(pay.status.toUpperCase())},${pay.paidAmount.toFixed(2)},${escCsv(customerNote)},${escCsv(o.tracking_code)},${escCsv(o.createdat)},${escCsv(completedIso)}`;
         }).join("\n");
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement("a");
@@ -3033,17 +3215,24 @@ export default function App() {
       case "weight": return result.sort((a, b) => (b.weightgrams || 0) - (a.weightgrams || 0));
       case "filesize": return result.sort((a, b) => (b.filesize || 0) - (a.filesize || 0));
       case "price": return result.sort((a, b) => (b.totalprice || 0) - (a.totalprice || 0));
-      default: return result.sort((a, b) => new Date(b.createdat || 0) - new Date(a.createdat || 0));
+      default: return result.sort((a, b) => (parseOrderTimestamp(b.createdat)?.getTime() || 0) - (parseOrderTimestamp(a.createdat)?.getTime() || 0));
     }
   }
 
   async function handleBulkStatus(newStatus) {
     if (selectedOrders.length === 0) return;
     const ordersToUpdate = orders.filter(o => selectedOrders.includes(o.id));
-    await supabase.from("orders").update({ status: newStatus }).in("id", selectedOrders);
+    const completedIso = isOrderDoneStatus(newStatus) ? new Date().toISOString() : null;
+    let { error } = await supabase
+      .from("orders")
+      .update({ status: newStatus, completed_at: completedIso })
+      .in("id", selectedOrders);
+    if (error && /completed_at|column|schema cache/i.test(error.message || "")) {
+      await supabase.from("orders").update({ status: newStatus }).in("id", selectedOrders);
+    }
     fetchOrders();
     ordersToUpdate.forEach(o => {
-      triggerOrderEmail("UPDATE", { ...o, status: newStatus }, o);
+      triggerOrderEmail("UPDATE", { ...o, status: newStatus, completed_at: completedIso }, o);
     });
     setSelectedOrders([]);
     addToast(`Updated ${selectedOrders.length} orders`, "success");
@@ -3053,6 +3242,7 @@ export default function App() {
     setConfirmModal({
       message: `Delete ${selectedOrders.length} orders permanently?`,
       onConfirm: async () => {
+        await cleanupOrderAdminNotesForOrders(supabase, selectedOrders);
         await supabase.from("orders").delete().in("id", selectedOrders);
         fetchOrders();
         setSelectedOrders([]);
@@ -3075,6 +3265,113 @@ export default function App() {
     }
     addToast("Store catalog saved live!", "success");
     return true;
+  }
+
+  async function handleCartOrderSubmit({
+    items = [],
+    totals,
+    customerName,
+    customerPhone,
+    customerEmail = null,
+    customerNote = "",
+    delivery
+  }) {
+    try {
+      const trackingCode = generateTrackingCode();
+      const uploadedUrls = [];
+      let totalFileSize = 0;
+
+      for (const it of items) {
+        if (it.kind === "custom" && Array.isArray(it.files)) {
+          for (const f of it.files) {
+            if (!f) continue;
+            totalFileSize += f.size || 0;
+            const safeName = `${Date.now()}_${f.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+            const { error: upErr } = await supabase.storage.from("stl-files").upload(safeName, f);
+            if (!upErr) {
+              const { data: pub } = supabase.storage.from("stl-files").getPublicUrl(safeName);
+              if (pub?.publicUrl) uploadedUrls.push(pub.publicUrl);
+            }
+          }
+        }
+        if (it.kind === "custom" && it.fileLink) {
+          uploadedUrls.push(it.fileLink);
+        }
+      }
+
+      const firstItem = items[0];
+      const orderName = items.length === 1
+        ? (firstItem.qty > 1 ? `${firstItem.name} (x${firstItem.qty})` : firstItem.name)
+        : `${firstItem.name} + ${items.length - 1} more (${totals.totalPieces} pcs)`;
+
+      const customItem = items.find((i) => i.kind === "custom");
+      const anyOversize = items.some((i) => i.oversize);
+      const meshWarnType = items.find((i) => i.meshWarn)?.meshWarn || "";
+      const storeColors = items.filter((i) => i.kind === "store").map((i) => i.colorSummary).filter(Boolean);
+      const combinedColor = customItem?.color || storeColors[0] || "Standard";
+      const combinedMaterial = customItem?.material || "PLA+";
+
+      let notesWithMeta = [
+        customerNote || "",
+        `[QTY:${totals.totalPieces}]`,
+        `[DEPOSIT:${totals.depositRequired}]`,
+        `[BALANCE:${totals.remainingBalance}]`,
+        totals.totalPrintHours > 0 ? `[HOURS:${totals.totalPrintHours.toFixed(1)}]` : null,
+        items.length === 1 && firstItem.kind === "store" ? `[STORE:${firstItem.productId}] [UNIT_EGP:${firstItem.unitPrice}]` : null,
+        anyOversize ? `[OVERSIZE:yes]` : null,
+        meshWarnType ? `[MESH_WARN:${meshWarnType}]` : null
+      ].filter(Boolean).join(" ").trim();
+
+      notesWithMeta = setCartItemsInNotes(notesWithMeta, items);
+      notesWithMeta = setShippingDetailsInNotes(notesWithMeta, delivery);
+
+      const payload = {
+        name: customerName,
+        phone: String(customerPhone || "").replace(/[\s\-()]/g, ""),
+        email: customerEmail || savedUserInfo.email || null,
+        ordername: orderName,
+        material: combinedMaterial,
+        color: combinedColor,
+        notes: notesWithMeta,
+        fileurl: uploadedUrls.join(","),
+        filesize: totalFileSize,
+        status: "queued",
+        priority: queuedOrdersCount,
+        weightgrams: totals.totalWeightGrams || 0,
+        pricepergram: 0,
+        totalprice: totals.grandTotal,
+        delivery_mode: normalizeDeliveryMode(delivery.mode),
+        tracking_code: trackingCode,
+        createdat: new Date().toISOString()
+      };
+
+      let { error: insertErr } = await supabase.from("orders").insert([payload]);
+      if (insertErr && /delivery_mode|column|schema cache/i.test(insertErr.message || "")) {
+        const { delivery_mode: _omitDeliveryMode, ...fallbackPayload } = payload;
+        ({ error: insertErr } = await supabase.from("orders").insert([fallbackPayload]));
+      }
+      if (insertErr) {
+        return { ok: false, error: insertErr.message };
+      }
+
+      dispatchAllOrderAlerts(payload);
+      try {
+        localStorage.setItem("jp_user_info", JSON.stringify({
+          name: customerName,
+          phone: customerPhone,
+          email: customerEmail || savedUserInfo.email || ""
+        }));
+        const savedCodes = JSON.parse(localStorage.getItem("jp_tracking_codes") || "[]");
+        savedCodes.push(trackingCode);
+        localStorage.setItem("jp_tracking_codes", JSON.stringify([...new Set(savedCodes)]));
+      } catch {}
+
+      fetchOrders();
+      addToast(`Order ${trackingCode} placed!`, "success");
+      return { ok: true, trackingCode };
+    } catch (err) {
+      return { ok: false, error: err?.message || "Failed to place order" };
+    }
   }
 
   async function handleStoreOrderSubmit({
@@ -3179,8 +3476,9 @@ export default function App() {
     setSavingCMS(false);
   }
 
-  async function handleTrackSearch() {
-    const q = trackSearch.trim().toLowerCase();
+  async function handleTrackSearch(overrideQuery) {
+    const raw = typeof overrideQuery === "string" ? overrideQuery : trackSearch;
+    const q = raw.trim().toLowerCase();
     if (!q) return;
     const { data } = await supabase.rpc("search_orders", { q });
     setTrackResults(data && data.length > 0 ? data : "NOT_FOUND");
@@ -3211,43 +3509,53 @@ export default function App() {
   // ===========================================================
   if (hash === "#boss" && isAdmin) {
     return (
-      <AdminDashboard
-        orders={orders}
-        setOrders={setOrders}
-        config={config}
-        setConfig={setConfig}
-        supabase={supabase}
-        PRINTERS={PRINTERS}
-        darkMode={darkMode}
-        adminEmail={adminEmail}
-        fetchOrders={fetchOrders}
-        fetchConfig={fetchConfig}
-        handleAdminLogout={handleAdminLogout}
-        addToast={addToast}
-        exportCSV={exportCSV}
-        galleryItems={galleryItems}
-        newGalleryItem={newGalleryItem}
-        setNewGalleryItem={setNewGalleryItem}
-        newGalleryFiles={newGalleryFiles}
-        setNewGalleryFiles={setNewGalleryFiles}
-        galleryUploading={galleryUploading}
-        galleryProcessing={galleryProcessing}
-        setGalleryProcessing={setGalleryProcessing}
-        handleAddGalleryItem={handleAddGalleryItem}
-        handleDeleteGalleryItem={handleDeleteGalleryItem}
-        handleTestTelegram={handleTestTelegram}
-        isTestingTelegram={isTestingTelegram}
-        handleTestDiscord={handleTestDiscord}
-        isTestingDiscord={isTestingDiscord}
-        handleTestEmail={handleTestEmail}
-        isTestingEmail={isTestingEmail}
-        triggerOrderEmail={triggerOrderEmail}
-        materials={materialRates}
-        setMaterials={setMaterialRates}
-        configLoaded={configLoaded}
-        storeConfig={storeConfig}
-        onSaveStoreConfig={handleSaveStoreConfig}
-      />
+      <>
+        <AdminDashboard
+          orders={orders}
+          setOrders={setOrders}
+          config={config}
+          setConfig={setConfig}
+          supabase={supabase}
+          PRINTERS={PRINTERS}
+          darkMode={darkMode}
+          adminEmail={adminEmail}
+          fetchOrders={fetchOrders}
+          fetchConfig={fetchConfig}
+          handleAdminLogout={handleAdminLogout}
+          addToast={addToast}
+          exportCSV={exportCSV}
+          galleryItems={galleryItems}
+          newGalleryItem={newGalleryItem}
+          setNewGalleryItem={setNewGalleryItem}
+          newGalleryFiles={newGalleryFiles}
+          setNewGalleryFiles={setNewGalleryFiles}
+          galleryUploading={galleryUploading}
+          galleryProcessing={galleryProcessing}
+          setGalleryProcessing={setGalleryProcessing}
+          handleAddGalleryItem={handleAddGalleryItem}
+          handleDeleteGalleryItem={handleDeleteGalleryItem}
+          handleTestTelegram={handleTestTelegram}
+          isTestingTelegram={isTestingTelegram}
+          handleTestDiscord={handleTestDiscord}
+          isTestingDiscord={isTestingDiscord}
+          handleTestEmail={handleTestEmail}
+          isTestingEmail={isTestingEmail}
+          triggerOrderEmail={triggerOrderEmail}
+          materials={materialRates}
+          setMaterials={setMaterialRates}
+          configLoaded={configLoaded}
+          storeConfig={storeConfig}
+          onSaveStoreConfig={handleSaveStoreConfig}
+        />
+        <div className="toast-container">
+          {toasts.map(t => (
+            <div key={t.id} className={`toast ${t.type}`}>
+              {t.msg}
+              <button className="toast-close" onClick={() => setToasts(p => p.filter(x => x.id !== t.id))}>x</button>
+            </div>
+          ))}
+        </div>
+      </>
     );
   }
 
@@ -3323,6 +3631,17 @@ export default function App() {
           <a href="/order" onClick={(e) => { e.preventDefault(); navigateTo("order"); }}>{storeEnabled ? "Custom Print" : "Order"}</a>
           <a href="/track" onClick={(e) => { e.preventDefault(); navigateTo("track"); }}>Track</a>
           <a href="/contact" onClick={(e) => { e.preventDefault(); navigateTo("contact"); }}>Contact</a>
+          <button
+            type="button"
+            className="nav-cart-btn"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              setIsCartOpen(true);
+            }}
+            aria-label={`Open shopping cart with ${totalCartCount} items`}
+          >
+            Cart ({totalCartCount})
+          </button>
         </div>
       </nav>
 
@@ -3337,12 +3656,9 @@ export default function App() {
           <StoreView
             onGoHome={() => navigateTo("home")}
             onCustomOrder={() => navigateTo("order")}
-            onTrackOrder={(code) => {
-              if (code) setTrackSearch(code);
-              navigateTo("track");
-            }}
-            onSubmitStoreOrder={handleStoreOrderSubmit}
-            copyToClipboard={copyToClipboard}
+            onAddToCart={handleAddStoreItemToCart}
+            onOpenCart={() => setIsCartOpen(true)}
+            cartCount={totalCartCount}
             whatsappNumber={config.whatsapp_number}
             resolveAsset={getAssetPath}
             storeConfig={storeConfig}
@@ -3353,12 +3669,9 @@ export default function App() {
           <StoreView
             onGoHome={() => navigateTo("home")}
             onCustomOrder={() => navigateTo("order")}
-            onTrackOrder={(code) => {
-              if (code) setTrackSearch(code);
-              navigateTo("track");
-            }}
-            onSubmitStoreOrder={handleStoreOrderSubmit}
-            copyToClipboard={copyToClipboard}
+            onAddToCart={handleAddStoreItemToCart}
+            onOpenCart={() => setIsCartOpen(true)}
+            cartCount={totalCartCount}
             whatsappNumber={config.whatsapp_number}
             resolveAsset={getAssetPath}
             storeConfig={storeConfig}
@@ -3392,8 +3705,13 @@ export default function App() {
             handleDrop={handleDrop}
             handleFileChange={handleFileChange}
             onUpdateItemQty={handleUpdateItemQty}
+            onUpdateItemTransform={handleUpdateItemTransform}
+            onAddCustomToCart={handleAddCustomToCart}
             onRemoveItem={handleRemoveItem}
             onClearItems={handleClearItems}
+            deliveryState={deliveryState}
+            setDeliveryState={setDeliveryState}
+            shippingZones={shippingZones}
             fileError={fileError}
             isParsingFiles={isParsingFiles}
             formErrors={formErrors}
@@ -3415,6 +3733,13 @@ export default function App() {
             normalizeUrl={normalizeUrl}
             getPlatformFromUrl={getPlatformFromUrl}
             onResetOrderFlow={handleResetOrderFlow}
+            onTrackOrderCode={(code) => {
+              if (code) {
+                setTrackSearch(code);
+                handleTrackSearch(code);
+              }
+              navigateTo("track");
+            }}
           />
         )}
 
@@ -3526,32 +3851,56 @@ export default function App() {
                     <StatusStepper status={r.status} />
 
                     {(() => {
-                      const delivery = getDeliveryModeFromOrder(r);
-                      const deliveryLabel = formatDeliveryMode(delivery);
+                      const shipInfo = getShippingDetailsFromOrder(r);
+                      const cartLines = getCartItemsFromOrder(r);
+                      const deliveryLabel = shipInfo.mode === "shipping"
+                        ? (shipInfo.zoneName ? `Delivery (${shipInfo.zoneName})` : formatDeliveryMode("shipping"))
+                        : formatDeliveryMode("pickup");
                       const depositMatch = r.notes?.match(/\[DEPOSIT:([^\]]+)\]/i) || r.notes?.match(/\[Deposit:\s*([^\]|EGP]+)/i);
                       const depositVal = r.deposit_required !== undefined && r.deposit_required !== null && !isNaN(Number(r.deposit_required))
                         ? Number(r.deposit_required)
                         : (depositMatch ? parseFloat(depositMatch[1]) : (r.totalprice ? Math.round(r.totalprice * 0.5) : null));
 
                       return (
-                        <div style={{ display: "flex", gap: 20, flexWrap: "wrap", marginTop: 20, paddingTop: 16, borderTop: "1px solid var(--border-glass)", fontSize: 13, color: "var(--text-secondary)" }}>
-                          <span>Material: <strong style={{ color: "var(--text-primary)" }}>{r.material || "PLA"}</strong></span>
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            Color:
-                            <span style={{ width: 10, height: 10, borderRadius: "50%", background: getColorHex(r.color), border: "1px solid rgba(255,255,255,0.3)", display: "inline-block" }} />
-                            <strong style={{ color: "var(--text-primary)" }}>{r.color || "Standard"}</strong>
-                          </span>
-                          {r.weightgrams > 0 && <span>Weight: <strong style={{ color: "var(--text-primary)" }}>{r.weightgrams} g</strong></span>}
-                          <span>Fulfillment: <strong style={{ color: "var(--text-primary)" }}>{deliveryLabel}</strong></span>
-                          {depositVal !== null && !isNaN(depositVal) && (
-                            <span>Deposit: <strong style={{ color: "var(--text-primary)" }}>{Number(depositVal).toFixed(0)} EGP</strong></span>
+                        <div style={{ marginTop: 20, paddingTop: 16, borderTop: "1px solid var(--border-glass)", fontSize: 13, color: "var(--text-secondary)" }}>
+                          {cartLines.length > 0 && (
+                            <div style={{ marginBottom: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+                              <strong style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: "0.04em", color: "var(--text-primary)" }}>Items</strong>
+                              {cartLines.map((cl, idx) => (
+                                <div key={idx} style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 12.5 }}>
+                                  <span>{cl.n} &times;{cl.q}{cl.d ? ` — ${cl.d}` : ""}</span>
+                                  <strong style={{ color: "var(--text-primary)" }}>{(Number(cl.u) * Number(cl.q)).toFixed(0)} EGP</strong>
+                                </div>
+                              ))}
+                            </div>
                           )}
-                          {r.totalprice > 0 ? (
-                            <span style={{ marginLeft: "auto" }}>Price: <strong style={{ color: "var(--accent)", fontSize: 15 }}>{r.totalprice.toFixed(2)} EGP</strong></span>
-                          ) : (
-                            <span style={{ marginLeft: "auto", color: "var(--text-tertiary)", fontSize: 12 }}>
-                              Rate: {Number(resolveMaterialRateEntry(materialRates, r.material || "PLA", parseFloat(config.price_per_gram) || 3.5).selling_rate.toFixed(3))} EGP/g
+                          <div style={{ display: "flex", gap: 20, flexWrap: "wrap" }}>
+                            <span>Material: <strong style={{ color: "var(--text-primary)" }}>{r.material || "PLA"}</strong></span>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                              Color:
+                              <span style={{ width: 10, height: 10, borderRadius: "50%", background: getColorHex(r.color), border: "1px solid rgba(255,255,255,0.3)", display: "inline-block" }} />
+                              <strong style={{ color: "var(--text-primary)" }}>{r.color || "Standard"}</strong>
                             </span>
+                            {r.weightgrams > 0 && <span>Weight: <strong style={{ color: "var(--text-primary)" }}>{r.weightgrams} g</strong></span>}
+                            <span>Fulfillment: <strong style={{ color: "var(--text-primary)" }}>{deliveryLabel}</strong></span>
+                            {shipInfo.mode === "shipping" && shipInfo.shippingFee > 0 && (
+                              <span>Delivery Fee: <strong style={{ color: "var(--text-primary)" }}>{shipInfo.shippingFee} EGP</strong></span>
+                            )}
+                            {depositVal !== null && !isNaN(depositVal) && (
+                              <span>Deposit: <strong style={{ color: "var(--text-primary)" }}>{Number(depositVal).toFixed(0)} EGP</strong></span>
+                            )}
+                            {r.totalprice > 0 ? (
+                              <span style={{ marginLeft: "auto" }}>Price: <strong style={{ color: "var(--accent)", fontSize: 15 }}>{r.totalprice.toFixed(2)} EGP</strong></span>
+                            ) : (
+                              <span style={{ marginLeft: "auto", color: "var(--text-tertiary)", fontSize: 12 }}>
+                                Rate: {Number(resolveMaterialRateEntry(materialRates, r.material || "PLA", parseFloat(config.price_per_gram) || 3.5).selling_rate.toFixed(3))} EGP/g
+                              </span>
+                            )}
+                          </div>
+                          {shipInfo.mode === "shipping" && shipInfo.address && (
+                            <div style={{ marginTop: 10, fontSize: 12.5 }}>
+                              Address: <strong style={{ color: "var(--text-primary)" }}>{shipInfo.address}</strong>
+                            </div>
                           )}
                         </div>
                       );
@@ -3726,6 +4075,30 @@ export default function App() {
       })()}
 
 
+
+      {/* -- UNIFIED SHOPPING CART DRAWER -- */}
+      <CartDrawer
+        isOpen={isCartOpen}
+        onClose={() => setIsCartOpen(false)}
+        cartItems={cartItems}
+        onUpdateQty={(id, nextQty) => setCartItems((prev) => updateCartItemQty(prev, id, nextQty))}
+        onRemoveItem={(id) => setCartItems((prev) => removeCartItem(prev, id))}
+        onClearCart={() => setCartItems([])}
+        onSubmitCartOrder={handleCartOrderSubmit}
+        onBrowseStore={() => navigateTo("store")}
+        onCustomOrder={() => navigateTo("order")}
+        onTrackOrder={(code) => {
+          if (code) {
+            setTrackSearch(code);
+            handleTrackSearch(code);
+          }
+          navigateTo("track");
+        }}
+        copyToClipboard={copyToClipboard}
+        shippingZones={shippingZones}
+        pricingSettings={config?.pricing_config || {}}
+        whatsappNumber={config.whatsapp_number}
+      />
 
       {/* -- FOOTER -- */}
       <footer className="site-footer">

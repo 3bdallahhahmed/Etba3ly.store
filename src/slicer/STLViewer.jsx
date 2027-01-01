@@ -44,6 +44,7 @@ const STLViewer = forwardRef(function STLViewer({
   layerHeight = 0.20,
   nozzleSize = 0.40,
   enableSupports = true,
+  scaleFactor = 1,
   printerId = 'centauri_carbon',
   onMetricsChange,
   showSlicerControls = false,
@@ -75,9 +76,10 @@ const STLViewer = forwardRef(function STLViewer({
     if (!geo || !controlsRef.current || !cameraRef.current) return;
     geo.computeBoundingBox();
     const bbox = geo.boundingBox;
-    const sx = Math.max(1, bbox.max.x - bbox.min.x);
-    const sy = Math.max(1, bbox.max.y - bbox.min.y);
-    const sz = Math.max(1, bbox.max.z - bbox.min.z);
+    const s = Number.isFinite(Number(scaleFactor)) && Number(scaleFactor) > 0 ? Number(scaleFactor) : 1;
+    const sx = Math.max(1, (bbox.max.x - bbox.min.x) * s);
+    const sy = Math.max(1, (bbox.max.y - bbox.min.y) * s);
+    const sz = Math.max(1, (bbox.max.z - bbox.min.z) * s);
     const modelMax = Math.max(sx, sy, sz);
 
     const targetY = Math.max(2, sy * 0.45);
@@ -295,9 +297,14 @@ const STLViewer = forwardRef(function STLViewer({
     }
   }, [color]);
 
-  // Re-estimate metrics when infill, material, pricePerGram, pricingSettings, layerHeight, nozzleSize, or enableSupports changes
+  // Re-estimate metrics & update visual scale when settings or scaleFactor change
   useEffect(() => {
+    const s = Number.isFinite(Number(scaleFactor)) && Number(scaleFactor) > 0 ? Number(scaleFactor) : 1;
+    if (modelGroupRef.current) {
+      modelGroupRef.current.scale.set(s, s, s);
+    }
     if (!geometryRef.current) return;
+    autoFrameCamera(geometryRef.current);
     const est = estimatePrintMetrics(geometryRef.current, {
       infillPercent,
       materialKey,
@@ -306,11 +313,12 @@ const STLViewer = forwardRef(function STLViewer({
       layerHeight,
       nozzleSize: nozzleSize || (layerHeight <= 0.10 ? 0.20 : 0.40),
       enableSupports,
+      scaleFactor: s,
       printerId
     });
     setLiveMetrics(est);
     if (onMetricsChange) onMetricsChange(est);
-  }, [infillPercent, materialKey, pricePerGram, pricingSettings?.micro_order_weight_threshold, pricingSettings?.micro_order_flat_price, layerHeight, nozzleSize, enableSupports, printerId]);
+  }, [infillPercent, materialKey, pricePerGram, pricingSettings?.micro_order_weight_threshold, pricingSettings?.micro_order_flat_price, layerHeight, nozzleSize, enableSupports, scaleFactor, printerId]);
 
   function disposeGroupResources(group) {
     if (!group) return;
@@ -376,6 +384,8 @@ const STLViewer = forwardRef(function STLViewer({
     const mesh = new THREE.Mesh(geo, mat);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
+    const s = Number.isFinite(Number(scaleFactor)) && Number(scaleFactor) > 0 ? Number(scaleFactor) : 1;
+    modelGroupRef.current.scale.set(s, s, s);
     modelGroupRef.current.add(mesh);
 
     // Auto-frame camera so model is prominent and clean
@@ -390,6 +400,7 @@ const STLViewer = forwardRef(function STLViewer({
       layerHeight,
       nozzleSize: nozzleSize || (layerHeight <= 0.10 ? 0.20 : 0.40),
       enableSupports,
+      scaleFactor: s,
       printerId
     });
     setLiveMetrics(est);

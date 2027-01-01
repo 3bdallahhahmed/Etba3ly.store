@@ -93,8 +93,6 @@ function optionError(o, value) {
   return '';
 }
 
-const isValidPhone = (raw) => /^01[0125]\d{8}$/.test(String(raw || '').replace(/[\s\-()]/g, ''));
-
 const colorSlug = (name) =>
   String(name || '')
     .toLowerCase()
@@ -372,9 +370,7 @@ function ProductModal({
   onClose,
   whatsappNumber,
   resolveAsset,
-  onSubmitStoreOrder,
-  onTrackOrder,
-  copyToClipboard,
+  onAddToCart,
 }) {
   const colors = useMemo(() => productColors(product, palette), [product, palette]);
   const parts = useMemo(() => productParts(product, palette), [product, palette]);
@@ -386,23 +382,7 @@ function ProductModal({
   const [qty, setQty] = useState(1);
   const [values, setValues] = useState({});
   const [touched, setTouched] = useState(false);
-
-  const savedUser = useMemo(() => {
-    try {
-      return JSON.parse(localStorage.getItem('jp_user_info') || '{}');
-    } catch {
-      return {};
-    }
-  }, []);
-
-  const [customerName, setCustomerName] = useState(savedUser.name || '');
-  const [customerPhone, setCustomerPhone] = useState(savedUser.phone || '');
-  const [deliveryMode, setDeliveryMode] = useState('pickup');
-  const [customerNote, setCustomerNote] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
-  const [confirmedOrder, setConfirmedOrder] = useState(null);
-  const [copiedCode, setCopiedCode] = useState(false);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -442,6 +422,14 @@ function ProductModal({
     ? parts.map((p) => `${p.label}: ${partColors[p.key].name}`).join(', ')
     : color.name;
 
+  const firstThumb = (() => {
+    const firstPhoto = product?.photos?.files?.[0];
+    if (firstPhoto) {
+      return /^https?:\/\//.test(firstPhoto) ? firstPhoto : resolveAsset(firstPhoto);
+    }
+    return null;
+  })();
+
   const whatsappMessage = [
     "Hello Etba3ly! I'd like to order from the store:",
     `${product.name} x${qty} (${formatPrice(unitPrice)} each)`,
@@ -449,8 +437,6 @@ function ProductModal({
       ? parts.map((p) => `${p.label}: ${partColors[p.key].name}`)
       : [`${product.colorLabel || 'Color'}: ${color.name}`]),
     ...selectedOptionLines,
-    `Fulfillment: ${deliveryMode === 'shipping' ? 'Nationwide Shipping' : 'Campus Pickup'}`,
-    ...(customerNote.trim() ? [`Note: ${customerNote.trim()}`] : []),
     `Total: ${formatPrice(total)}`,
   ].join('\n');
 
@@ -463,9 +449,9 @@ function ProductModal({
     }
   };
 
-  const handlePlaceOrder = async (e) => {
+  const handleAddToCartSubmit = (e) => {
     e.preventDefault();
-    if (isSoldOut || submitting) return;
+    if (isSoldOut) return;
     setTouched(true);
     setSubmitError('');
 
@@ -473,56 +459,27 @@ function ProductModal({
       setSubmitError('Please complete the required product details above.');
       return;
     }
-    if (!customerName.trim()) {
-      setSubmitError('Please enter your name.');
-      return;
-    }
-    if (!isValidPhone(customerPhone)) {
-      setSubmitError('Enter a valid Egyptian phone number (01xxxxxxxxx).');
-      return;
-    }
 
-    if (typeof onSubmitStoreOrder !== 'function') {
-      setSubmitError('Order submission is unavailable right now.');
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      const result = await onSubmitStoreOrder({
+    if (typeof onAddToCart === 'function') {
+      onAddToCart({
         product,
+        productId: product.id,
+        name: product.name,
         qty,
         unitPrice,
-        total,
         colorSummary,
         optionLines: selectedOptionLines,
-        customerName: customerName.trim(),
-        customerPhone: customerPhone.trim(),
-        deliveryMode,
-        customerNote: customerNote.trim(),
+        thumbnail: firstThumb,
+        art: product.art || 'cube',
       });
-      if (result && result.ok) {
-        setConfirmedOrder(result);
-      } else {
-        setSubmitError(result?.error || 'Could not place order. Please try again.');
-      }
-    } catch (err) {
-      setSubmitError(err?.message || 'Could not place order. Please try again.');
-    } finally {
-      setSubmitting(false);
+      onClose();
     }
   };
 
-  const handleCopyCode = async () => {
-    if (!confirmedOrder?.trackingCode) return;
-    if (typeof copyToClipboard === 'function') {
-      await copyToClipboard(confirmedOrder.trackingCode);
-    } else if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(confirmedOrder.trackingCode);
-    }
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 2000);
-  };
+  const confirmedOrder = null;
+  const copiedCode = false;
+  const handleCopyCode = () => {};
+  const onTrackOrder = null;
 
   return createPortal(
     <div className="modal-overlay store-modal-overlay" onClick={onClose} role="dialog" aria-modal="true" aria-labelledby="store-modal-title">
@@ -672,86 +629,22 @@ function ProductModal({
               </div>
             </div>
 
-            <form className="store-checkout-form" onSubmit={handlePlaceOrder} noValidate>
-              <div className="store-checkout-grid">
-                <label className="store-field">
-                  <span>Your Name</span>
-                  <input
-                    type="text"
-                    value={customerName}
-                    placeholder="Full name"
-                    onChange={(e) => setCustomerName(e.target.value)}
-                    disabled={isSoldOut}
-                  />
-                </label>
-                <label className="store-field">
-                  <span>Phone / WhatsApp</span>
-                  <input
-                    type="tel"
-                    inputMode="tel"
-                    value={customerPhone}
-                    placeholder="01xxxxxxxxx"
-                    onChange={(e) => setCustomerPhone(e.target.value)}
-                    disabled={isSoldOut}
-                  />
-                </label>
-              </div>
-
-              <div className="store-field">
-                <span>Fulfillment</span>
-                <div className="store-delivery-toggle" role="radiogroup" aria-label="Fulfillment">
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={deliveryMode === 'pickup'}
-                    className={deliveryMode === 'pickup' ? 'selected' : ''}
-                    onClick={() => setDeliveryMode('pickup')}
-                    disabled={isSoldOut}
-                  >
-                    Campus Pickup
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={deliveryMode === 'shipping'}
-                    className={deliveryMode === 'shipping' ? 'selected' : ''}
-                    onClick={() => setDeliveryMode('shipping')}
-                    disabled={isSoldOut}
-                  >
-                    Nationwide Shipping
-                  </button>
-                </div>
-              </div>
-
-              <label className="store-field">
-                <span>Order Note (optional)</span>
-                <input
-                  type="text"
-                  value={customerNote}
-                  maxLength={160}
-                  placeholder="Dorm / pickup time / special request"
-                  onChange={(e) => setCustomerNote(e.target.value)}
-                  disabled={isSoldOut}
-                />
-              </label>
-
+            <form className="store-checkout-form" onSubmit={handleAddToCartSubmit} noValidate>
               {submitError && <div className="store-error" role="alert" style={{ marginBottom: 10 }}>{submitError}</div>}
 
               <div className="store-total-row">
-                <span>Total</span>
+                <span>Subtotal</span>
                 <strong>{formatPrice(total)}</strong>
               </div>
 
               <button
                 type="submit"
                 className="btn btn-accent store-order-btn"
-                disabled={isSoldOut || submitting}
+                disabled={isSoldOut}
               >
                 {isSoldOut
                   ? 'Currently Sold Out'
-                  : submitting
-                    ? 'Placing Order...'
-                    : `Place Order — ${formatPrice(total)}`}
+                  : `Add to Cart — ${formatPrice(total)}`}
               </button>
 
               {hasWhatsapp && !isSoldOut && (
@@ -780,9 +673,9 @@ function ProductModal({
 export default function StoreView({
   onGoHome,
   onCustomOrder,
-  onTrackOrder,
-  onSubmitStoreOrder,
-  copyToClipboard,
+  onAddToCart,
+  onOpenCart,
+  cartCount = 0,
   whatsappNumber,
   resolveAsset = (p) => p,
   storeConfig = null,
@@ -828,6 +721,11 @@ export default function StoreView({
           <a href="/order" className="btn btn-glass" onClick={(e) => { e.preventDefault(); onCustomOrder(); }}>
             Upload Custom Model
           </a>
+          {typeof onOpenCart === 'function' && (
+            <button type="button" className="btn btn-accent" onClick={onOpenCart}>
+              Cart ({cartCount})
+            </button>
+          )}
         </div>
         {totalVisibleCount > 4 && (
           <div className="store-search-wrap">
@@ -922,9 +820,7 @@ export default function StoreView({
           onClose={close}
           whatsappNumber={whatsappNumber}
           resolveAsset={resolveAsset}
-          onSubmitStoreOrder={onSubmitStoreOrder}
-          onTrackOrder={onTrackOrder}
-          copyToClipboard={copyToClipboard}
+          onAddToCart={onAddToCart}
         />
       )}
     </section>

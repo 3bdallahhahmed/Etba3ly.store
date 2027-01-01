@@ -1,5 +1,8 @@
 import React, { useState, useRef, useEffect } from "react";
 import STLViewer from "../slicer/STLViewer.jsx";
+import DeliveryFields from "./DeliveryFields.jsx";
+import { validateDeliveryState } from "../utils/deliveryUtils.js";
+import { UNIT_FACTORS, computeFitToBedScalePercent } from "../slicer/slicerEngine.js";
 import { buildWhatsAppUrl } from "../utils/whatsapp.js";
 import { parseFilamentCatalog } from "../utils/pricingEngine.js";
 
@@ -132,8 +135,13 @@ export default function OrderFlow({
   handleDrop,
   handleFileChange,
   onUpdateItemQty,
+  onUpdateItemTransform,
+  onAddCustomToCart,
   onRemoveItem,
   onClearItems,
+  deliveryState,
+  setDeliveryState,
+  shippingZones,
   fileError,
   isParsingFiles = false,
   formErrors,
@@ -154,7 +162,8 @@ export default function OrderFlow({
   isValidUrl,
   normalizeUrl,
   getPlatformFromUrl,
-  onResetOrderFlow
+  onResetOrderFlow,
+  onTrackOrderCode
 }) {
   const fileInputRef = useRef(null);
   const stepHeadingRef = useRef(null);
@@ -173,7 +182,9 @@ export default function OrderFlow({
   // Keep viewport cleanly framed and accessible on step transitions
   useEffect(() => {
     if (typeof window !== "undefined") {
-      window.scrollTo({ top: 0, behavior: "smooth" });
+      window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+      if (document?.documentElement) document.documentElement.scrollTop = 0;
+      if (document?.body) document.body.scrollTop = 0;
     }
     const timer = setTimeout(() => {
       if (stepHeadingRef.current) {
@@ -322,6 +333,7 @@ export default function OrderFlow({
     const nameErr = validateDetailField("name", newOrder.name);
     const phoneErr = validateDetailField("phone", newOrder.phone);
     const emailErr = validateDetailField("email", newOrder.email);
+    const delivCheck = validateDeliveryState(deliveryState, shippingZones);
 
     setTouchedDetails({ name: true, phone: true, email: true });
     const nextErrors = {};
@@ -333,7 +345,9 @@ export default function OrderFlow({
       ...prev,
       name: nameErr,
       phone: phoneErr,
-      email: emailErr
+      email: emailErr,
+      deliveryArea: delivCheck.errors.area || null,
+      deliveryStreet: delivCheck.errors.street || null
     }));
 
     if (nameErr) {
@@ -348,7 +362,10 @@ export default function OrderFlow({
       emailInputRef.current?.focus();
       return;
     }
-
+    if (!delivCheck.ok) {
+      addToast(delivCheck.errors.area || delivCheck.errors.street || "Please enter your delivery address.", "error");
+      return;
+    }
     setOrderStep(3);
   }
 
@@ -529,91 +546,254 @@ export default function OrderFlow({
                     const lineWeight = Math.round(unitWeight * item.quantity * 100) / 100;
                     const dims = est?.metrics;
                     const fitsBed = est ? est.fitsBed : true;
+                    const activeUnit = item.unit || "mm";
+                    const unitFactor = UNIT_FACTORS[activeUnit] || 1;
+                    const activeScalePct = Number.isFinite(Number(item.scalePercent)) && Number(item.scalePercent) > 0
+                      ? Number(item.scalePercent)
+                      : 100;
+                    const baseW = Number(item.rawDims?.width ?? dims?.rawWidth ?? 0);
+                    const baseD = Number(item.rawDims?.depth ?? dims?.rawDepth ?? 0);
+                    const baseH = Number(item.rawDims?.height ?? dims?.rawHeight ?? 0);
+                    const maxRawDim = Math.max(baseW, baseD, baseH);
+                    const showTinyHint = (item.kind === "stl" || item.kind === "3mf") && maxRawDim > 0 && maxRawDim < 10 && activeUnit === "mm";
+                    const meshHealth = item.meshHealth || null;
+                    const hasMeshWarn = Boolean(meshHealth && (!meshHealth.isWatertight || meshHealth.hasZeroOrNegativeVolume));
+
+                    const applyTargetAxisMm = (axisKey, targetValRaw) => {
+                      const targetMm = parseFloat(targetValRaw);
+                      if (!Number.isFinite(targetMm) || targetMm <= 0 || !onUpdateItemTransform) return;
+                      const baseAxis = axisKey === "x" ? baseW : axisKey === "y" ? baseD : baseH;
+                      if (baseAxis <= 0) return;
+                      const nextPct = Math.max(10, Math.min(5000, Math.round((targetMm / (baseAxis * unitFactor)) * 1000) / 10));
+                      onUpdateItemTransform(item.id, { scalePercent: nextPct });
+                    };
 
                     return (
-                      <li key={item.id} className="order-part-row">
-                        <div className="order-part-thumb" aria-hidden={!item.thumbnail ? "true" : undefined}>
-                          {item.thumbnail ? (
-                            <img src={item.thumbnail} alt={`Preview of ${item.name}`} />
-                          ) : item.kind === "archive" ? (
-                            <ArchiveMiniIcon />
-                          ) : (
-                            <CubeMiniIcon />
-                          )}
-                        </div>
-
-                        <div className="order-part-meta">
-                          <div className="order-part-name-row">
-                            <span className="order-part-name" title={item.name}>
-                              {item.name}
-                            </span>
-                            {!fitsBed && (
-                              <span className="order-part-warn">Exceeds 256mm bed</span>
-                            )}
-                          </div>
-                          <div className="order-part-specs">
-                            {item.kind === "archive" ? (
-                              <span>Archive verified &middot; Quoted on review</span>
-                            ) : est ? (
-                              <span>
-                                {unitWeight.toFixed(1)} g each
-                                {item.quantity > 1 ? ` (${lineWeight.toFixed(1)} g total)` : ""}
-                                {est.isMultiPlate
-                                  ? ` · ${est.plateCount} plates`
-                                  : (dims ? ` · ${dims.width}×${dims.depth}×${dims.height} mm` : "")}
-                              </span>
+                      <li key={item.id} className="order-part-row order-part-row-extended">
+                        <div className="order-part-main">
+                          <div className="order-part-thumb" aria-hidden={!item.thumbnail ? "true" : undefined}>
+                            {item.thumbnail ? (
+                              <img src={item.thumbnail} alt={`Preview of ${item.name}`} />
+                            ) : item.kind === "archive" ? (
+                              <ArchiveMiniIcon />
                             ) : (
-                              <span>{item.parseError ? "Workshop will verify size" : "Calculating..."}</span>
+                              <CubeMiniIcon />
                             )}
+                          </div>
+
+                          <div className="order-part-meta">
+                            <div className="order-part-name-row">
+                              <span className="order-part-name" title={item.name}>
+                                {item.name}
+                              </span>
+                              {!fitsBed && (
+                                <span className="order-part-warn">Exceeds 256mm bed</span>
+                              )}
+                            </div>
+                            <div className="order-part-specs">
+                              {item.kind === "archive" ? (
+                                <span>Archive verified &middot; Quoted on review</span>
+                              ) : est ? (
+                                <span>
+                                  {unitWeight.toFixed(1)} g each
+                                  {item.quantity > 1 ? ` (${lineWeight.toFixed(1)} g total)` : ""}
+                                  {est.isMultiPlate
+                                    ? ` · ${est.plateCount} plates`
+                                    : (dims ? ` · ${dims.width}×${dims.depth}×${dims.height} mm` : "")}
+                                </span>
+                              ) : (
+                                <span>{item.parseError ? "Workshop will verify size" : "Calculating..."}</span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="order-part-controls">
+                            {(item.kind === "stl" || item.kind === "3mf") && item.geometry && (
+                              <button
+                                type="button"
+                                className="order-icon-btn order-inspect-btn"
+                                onClick={() => setInspectingItem(item)}
+                                aria-label={`Inspect ${item.name} in 3D`}
+                                title="Inspect in 3D"
+                              >
+                                3D
+                              </button>
+                            )}
+
+                            <div className="order-qty-stepper" role="group" aria-label={`Quantity for ${item.name}`}>
+                              <button
+                                type="button"
+                                className="order-qty-btn"
+                                disabled={item.quantity <= 1}
+                                onClick={() => onUpdateItemQty(item.id, item.quantity - 1)}
+                                aria-label={`Decrease quantity of ${item.name}`}
+                              >
+                                &minus;
+                              </button>
+                              <span className="order-qty-val" aria-live="polite">
+                                {item.quantity}
+                              </span>
+                              <button
+                                type="button"
+                                className="order-qty-btn"
+                                onClick={() => onUpdateItemQty(item.id, item.quantity + 1)}
+                                aria-label={`Increase quantity of ${item.name}`}
+                              >
+                                +
+                              </button>
+                            </div>
+
+                            <button
+                              type="button"
+                              className="order-icon-btn order-remove-btn"
+                              onClick={() => onRemoveItem(item.id)}
+                              aria-label={`Remove ${item.name}`}
+                              title="Remove model"
+                            >
+                              <TrashIcon />
+                            </button>
                           </div>
                         </div>
 
-                        <div className="order-part-controls">
-                          {(item.kind === "stl" || item.kind === "3mf") && item.geometry && (
-                            <button
-                              type="button"
-                              className="order-icon-btn order-inspect-btn"
-                              onClick={() => setInspectingItem(item)}
-                              aria-label={`Inspect ${item.name} in 3D`}
-                              title="Inspect in 3D"
-                            >
-                              3D
-                            </button>
-                          )}
+                        {(item.kind === "stl" || item.kind === "3mf") && dims && onUpdateItemTransform && (
+                          <div className="order-transform-bar">
+                            <div className="order-unit-group" role="group" aria-label={`Units for ${item.name}`}>
+                              {["mm", "cm", "in"].map((u) => (
+                                <button
+                                  key={u}
+                                  type="button"
+                                  className={`order-unit-btn ${activeUnit === u ? "active" : ""}`}
+                                  onClick={() => onUpdateItemTransform(item.id, { unit: u })}
+                                >
+                                  {u}
+                                </button>
+                              ))}
+                            </div>
 
-                          <div className="order-qty-stepper" role="group" aria-label={`Quantity for ${item.name}`}>
-                            <button
-                              type="button"
-                              className="order-qty-btn"
-                              disabled={item.quantity <= 1}
-                              onClick={() => onUpdateItemQty(item.id, item.quantity - 1)}
-                              aria-label={`Decrease quantity of ${item.name}`}
-                            >
-                              &minus;
-                            </button>
-                            <span className="order-qty-val" aria-live="polite">
-                              {item.quantity}
+                            <label className="order-scale-field">
+                              <span>Scale %</span>
+                              <input
+                                type="number"
+                                min="10"
+                                max="5000"
+                                step="1"
+                                value={activeScalePct}
+                                onChange={(e) => {
+                                  const next = parseFloat(e.target.value);
+                                  if (Number.isFinite(next) && next >= 1 && next <= 5000) {
+                                    onUpdateItemTransform(item.id, { scalePercent: next });
+                                  }
+                                }}
+                              />
+                            </label>
+
+                            <div className="order-dims-inputs" aria-label="Target dimensions in mm">
+                              <label>
+                                <span>X</span>
+                                <input
+                                  type="number"
+                                  min="0.1"
+                                  step="0.1"
+                                  defaultValue={dims.width}
+                                  key={`${item.id}-x-${activeUnit}-${activeScalePct}`}
+                                  onBlur={(e) => applyTargetAxisMm("x", e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      applyTargetAxisMm("x", e.currentTarget.value);
+                                    }
+                                  }}
+                                />
+                              </label>
+                              <label>
+                                <span>Y</span>
+                                <input
+                                  type="number"
+                                  min="0.1"
+                                  step="0.1"
+                                  defaultValue={dims.depth}
+                                  key={`${item.id}-y-${activeUnit}-${activeScalePct}`}
+                                  onBlur={(e) => applyTargetAxisMm("y", e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      applyTargetAxisMm("y", e.currentTarget.value);
+                                    }
+                                  }}
+                                />
+                              </label>
+                              <label>
+                                <span>Z</span>
+                                <input
+                                  type="number"
+                                  min="0.1"
+                                  step="0.1"
+                                  defaultValue={dims.height}
+                                  key={`${item.id}-z-${activeUnit}-${activeScalePct}`}
+                                  onBlur={(e) => applyTargetAxisMm("z", e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      applyTargetAxisMm("z", e.currentTarget.value);
+                                    }
+                                  }}
+                                />
+                              </label>
+                              <span className="order-dims-unit">mm</span>
+                            </div>
+
+                            {activeScalePct !== 100 && (
+                              <button
+                                type="button"
+                                className="order-reset-scale-btn"
+                                onClick={() => onUpdateItemTransform(item.id, { scalePercent: 100 })}
+                              >
+                                Reset
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {showTinyHint && onUpdateItemTransform && (
+                          <div className="order-alert order-alert-info">
+                            <span>Very small model (&lt; 10 mm) &mdash; exported in inches or cm?</span>
+                            <div className="order-alert-actions">
+                              <button type="button" onClick={() => onUpdateItemTransform(item.id, { unit: "in" })}>
+                                Use Inches (25.4x)
+                              </button>
+                              <button type="button" onClick={() => onUpdateItemTransform(item.id, { unit: "cm" })}>
+                                Use cm (10x)
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {!fitsBed && dims && onUpdateItemTransform && (
+                          <div className="order-alert order-alert-danger">
+                            <span>
+                              Too large for single plate (max 256 &times; 256 &times; 256 mm) &mdash; requires splitting or manual quote.
                             </span>
                             <button
                               type="button"
-                              className="order-qty-btn"
-                              onClick={() => onUpdateItemQty(item.id, item.quantity + 1)}
-                              aria-label={`Increase quantity of ${item.name}`}
+                              onClick={() => {
+                                const fitPct = computeFitToBedScalePercent(baseW, baseD, baseH, activeUnit);
+                                onUpdateItemTransform(item.id, { scalePercent: fitPct });
+                              }}
                             >
-                              +
+                              Fit to 256mm
                             </button>
                           </div>
+                        )}
 
-                          <button
-                            type="button"
-                            className="order-icon-btn order-remove-btn"
-                            onClick={() => onRemoveItem(item.id)}
-                            aria-label={`Remove ${item.name}`}
-                            title="Remove model"
-                          >
-                            <TrashIcon />
-                          </button>
-                        </div>
+                        {hasMeshWarn && (
+                          <div className="order-alert order-alert-warn">
+                            <span>
+                              {meshHealth.hasZeroOrNegativeVolume
+                                ? "Mesh warning: zero or inverted volume detected. Final weight will be verified by our workshop."
+                                : `Mesh warning: open or non-manifold edges detected (${meshHealth.openEdges} open, ${meshHealth.nonManifoldEdges} non-manifold). Workshop will inspect before printing.`}
+                            </span>
+                          </div>
+                        )}
                       </li>
                     );
                   })}
@@ -871,6 +1051,40 @@ export default function OrderFlow({
                 </div>
               </fieldset>
 
+              {/* Fulfillment Mode */}
+              <fieldset className="order-fieldset">
+                <legend className="order-field-legend">Fulfillment</legend>
+                <div
+                  className="order-segmented-tray"
+                  style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}
+                >
+                  {[
+                    { id: "pickup", title: "Campus Pickup", subtitle: "E-JUST Dorms / Campus" },
+                    { id: "shipping", title: "Nationwide Shipping", subtitle: "Courier across Egypt" }
+                  ].map((opt) => {
+                    const currentMode = (deliveryState?.mode || newOrder.deliveryMode || "pickup") === "shipping" ? "shipping" : "pickup";
+                    const isSelected = currentMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => {
+                          setNewOrder((p) => ({ ...p, deliveryMode: opt.id }));
+                          if (typeof setDeliveryState === "function") {
+                            setDeliveryState((prev) => ({ ...(prev || {}), mode: opt.id }));
+                          }
+                        }}
+                        className={`order-tile-btn ${isSelected ? "selected" : ""}`}
+                      >
+                        <span className="order-tile-main">{opt.title}</span>
+                        <span className="order-tile-sub">{opt.subtitle}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </fieldset>
+
               {/* Compact Price Box */}
               <div className="order-price-box">
                 <div className="order-price-stats">
@@ -933,6 +1147,16 @@ export default function OrderFlow({
                 >
                   Continue to Details &rarr;
                 </button>
+                {typeof onAddCustomToCart === "function" && (orderItems.length > 0 || Boolean((newOrder.fileLink || "").trim())) && (
+                  <button
+                    type="button"
+                    className="order-btn order-btn-secondary order-btn-full"
+                    style={{ marginTop: 8 }}
+                    onClick={onAddCustomToCart}
+                  >
+                    Add Custom Print to Cart
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -951,6 +1175,7 @@ export default function OrderFlow({
                 <span>
                   {newOrder.material || "PLA"} &middot; {newOrder.color || "Standard"} &middot;{" "}
                   {getQualityLabel(selectedTier, orderLayerHeight, orderInfill)} &middot;{" "}
+                  {(newOrder.deliveryMode || "pickup") === "shipping" ? "Nationwide Shipping" : "Campus Pickup"} &middot;{" "}
                   <strong>{compactSummaryPriceText}</strong>
                 </span>
               </div>
@@ -964,6 +1189,22 @@ export default function OrderFlow({
             </div>
 
             <form onSubmit={handleDetailsSubmit} noValidate className="order-details-form">
+              <div className="order-field-group">
+                <label htmlFor="order-project-title" className="order-field-label">
+                  Order / Project Title (Optional)
+                </label>
+                <input
+                  id="order-project-title"
+                  name="orderName"
+                  type="text"
+                  enterKeyHint="next"
+                  value={newOrder.orderName || ""}
+                  onChange={(e) => setNewOrder((p) => ({ ...p, orderName: e.target.value }))}
+                  placeholder="e.g. Robotics Arm Bracket / Graduation Prototype"
+                  className="order-input"
+                />
+              </div>
+
               <div className="order-field-group">
                 <label htmlFor="order-name" className="order-field-label">
                   Full Name <span className="order-req" aria-hidden="true">*</span>
@@ -1069,6 +1310,25 @@ export default function OrderFlow({
               </div>
 
               <div className="order-field-group">
+                <span className="order-field-label">Fulfillment &amp; Delivery</span>
+                <DeliveryFields
+                  value={deliveryState}
+                  onChange={(next) => {
+                    if (setDeliveryState) setDeliveryState(next);
+                    if (formErrors.deliveryArea || formErrors.deliveryStreet) {
+                      setFormErrors((prev) => ({ ...prev, deliveryArea: null, deliveryStreet: null }));
+                    }
+                  }}
+                  shippingZones={shippingZones}
+                  errors={{
+                    area: formErrors.deliveryArea,
+                    street: formErrors.deliveryStreet
+                  }}
+                  idPrefix="order-delivery"
+                />
+              </div>
+
+              <div className="order-field-group">
                 <div className="order-label-row">
                   <label htmlFor="order-notes" className="order-field-label">
                     Notes (Optional)
@@ -1149,7 +1409,7 @@ export default function OrderFlow({
                               ? `${unitW.toFixed(1)} g each · ${lineW.toFixed(1)} g subtotal`
                               : item.kind === "archive"
                               ? "Archive verified · Quoted on review"
-                              : "Size verified by workshop"}
+                              : "Workshop will verify size"}
                           </div>
                         </div>
                         <span className="order-qty-badge">&times;{item.quantity}</span>
@@ -1203,8 +1463,18 @@ export default function OrderFlow({
                     </div>
                     <div className="order-kv">
                       <span>Fulfillment</span>
-                      <strong>Campus Pickup</strong>
+                      <strong>
+                        {orderSummary.deliveryMode === "shipping" && orderSummary.shippingZone
+                          ? `${orderSummary.shippingZone.name} (+${orderSummary.shippingFee} EGP)`
+                          : "Campus Pickup (Free)"}
+                      </strong>
                     </div>
+                    {orderSummary.deliveryMode === "shipping" && orderSummary.deliveryAddress && (
+                      <div className="order-kv order-kv-notes">
+                        <span>Address</span>
+                        <strong>{orderSummary.deliveryAddress}</strong>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1260,12 +1530,18 @@ export default function OrderFlow({
                         : `${orderSummary.activeRate.toFixed(2)} EGP/g`}
                     </strong>
                   </div>
+                  {orderSummary.deliveryMode === "shipping" && orderSummary.shippingZone && (
+                    <div className="order-kv">
+                      <span>Delivery ({orderSummary.shippingZone.name})</span>
+                      <strong>{orderSummary.shippingFee} EGP</strong>
+                    </div>
+                  )}
                 </div>
 
                 <div className="order-invoice-total">
                   <span>Estimated Total</span>
                   {orderSummary.hasSlicedWeight ? (
-                    <strong className="order-accent-price">{orderSummary.estimatedTotal} EGP</strong>
+                    <strong className="order-accent-price">{orderSummary.grandTotal ?? orderSummary.estimatedTotal} EGP</strong>
                   ) : (
                     <strong>Confirmed After Review</strong>
                   )}
@@ -1274,10 +1550,10 @@ export default function OrderFlow({
                 {orderSummary.hasSlicedWeight && (
                   <div className="order-deposit-strip">
                     <span>
-                      50% Deposit: <strong>{orderSummary.depositRequired} EGP</strong>
+                      50% Deposit (items): <strong>{orderSummary.depositRequired} EGP</strong>
                     </span>
                     <span>
-                      Upon Pickup: <strong>{orderSummary.remainingBalance} EGP</strong>
+                      On {orderSummary.deliveryMode === "shipping" ? "Delivery" : "Pickup"}: <strong>{orderSummary.remainingBalance} EGP</strong>
                     </span>
                   </div>
                 )}
@@ -1394,8 +1670,13 @@ export default function OrderFlow({
                 type="button"
                 className="order-btn order-btn-accent order-btn-full"
                 onClick={() => {
+                  const code = successModal;
                   setOrderStep(1);
-                  navigateTo("track");
+                  if (onTrackOrderCode) {
+                    onTrackOrderCode(code);
+                  } else {
+                    navigateTo("track");
+                  }
                 }}
               >
                 Track Your Order
@@ -1463,6 +1744,7 @@ export default function OrderFlow({
                 layerHeight={orderLayerHeight}
                 nozzleSize={orderNozzle}
                 enableSupports={enableSupports}
+                scaleFactor={(UNIT_FACTORS[inspectingItem.unit || "mm"] || 1) * ((Number(inspectingItem.scalePercent) || 100) / 100)}
                 materialKey={newOrder.material || "pla"}
                 pricePerGram={orderSummary.activeRate}
                 pricingSettings={{

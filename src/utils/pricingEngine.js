@@ -20,7 +20,7 @@ export const DEFAULT_PRICING_SETTINGS = {
   printing_hourly_rate: 0.00,      // 0 by default so normal 3.5/g is exact
   pickup_minimum: 50.00,           // 50 EGP campus pickup baseline
   shipping_minimum: 150.00,        // 150 EGP minimum for courier shipping
-  packaging_fee: 25.00,
+  packaging_fee: 0.00,
   actual_packaging_cost: 10.00,
 
   // Direct operating costs & amortization
@@ -51,11 +51,59 @@ export const DEFAULT_MATERIAL_RATES = {
 };
 
 export const DEFAULT_SHIPPING_ZONES = {
-  alexandria: { name: "Alexandria", cost: 55.00 },
-  cairo_giza: { name: "Cairo / Giza", cost: 75.00 },
-  delta_canal: { name: "Delta / Canal", cost: 90.00 },
-  upper_egypt: { name: "Upper Egypt / Remote", cost: 110.00 }
+  alexandria: { key: "alexandria", name: "Alexandria", cost: 55.00, enabled: true },
+  cairo_giza: { key: "cairo_giza", name: "Cairo / Giza", cost: 75.00, enabled: true },
+  delta_canal: { key: "delta_canal", name: "Delta / Canal Cities", cost: 90.00, enabled: true },
+  upper_egypt: { key: "upper_egypt", name: "Upper Egypt / Remote", cost: 110.00, enabled: true }
 };
+
+/**
+ * Normalizes editable shipping zones stored in site_config.pricing_config.shipping_zones.
+ * Falls back cleanly to DEFAULT_SHIPPING_ZONES when missing or partial.
+ */
+export function normalizeShippingZones(rawZones = null) {
+  const result = {};
+  for (const [key, def] of Object.entries(DEFAULT_SHIPPING_ZONES)) {
+    result[key] = { ...def };
+  }
+  if (!rawZones || typeof rawZones !== "object") {
+    return result;
+  }
+
+  // Accept either array or object map
+  const entries = Array.isArray(rawZones)
+    ? rawZones.map((z, idx) => [String(z?.key || z?.id || `zone_${idx}`), z])
+    : Object.entries(rawZones);
+
+  entries.forEach(([rawKey, rawVal]) => {
+    if (!rawVal || typeof rawVal !== "object") return;
+    const key = String(rawVal.key || rawKey || "").toLowerCase().trim().replace(/[^a-z0-9_]+/g, "_");
+    if (!key || key === "campus_dorm") return; // No shipping in dorms
+    const base = DEFAULT_SHIPPING_ZONES[key] || { key, name: key, cost: 55, enabled: true };
+    const parsedCost = Number(rawVal.cost);
+    result[key] = {
+      key,
+      name: String(rawVal.name || base.name || key).trim() || base.name,
+      cost: Number.isFinite(parsedCost) && parsedCost >= 0 ? Math.round(parsedCost * 100) / 100 : base.cost,
+      enabled: rawVal.enabled !== false
+    };
+  });
+
+  return result;
+}
+
+/**
+ * Returns the requested enabled zone, or the first enabled zone as a safe fallback.
+ */
+export function resolveShippingZone(rawZones, zoneKey) {
+  const zones = normalizeShippingZones(rawZones);
+  const enabledList = Object.values(zones).filter((z) => z.enabled !== false);
+  const cleanKey = String(zoneKey || "").toLowerCase().trim();
+  if (cleanKey && zones[cleanKey] && zones[cleanKey].enabled !== false) {
+    return zones[cleanKey];
+  }
+  return enabledList[0] || DEFAULT_SHIPPING_ZONES.alexandria;
+}
 
 /**
  * Resolves CSS color hex from filament color names.
@@ -355,6 +403,7 @@ export function calculateOrderQuote({
   items = [], // [{ weightGrams, printHours, materialKey, quantity }]
   deliveryMode = "pickup", // "pickup" | "shipping"
   shippingZoneKey = "alexandria",
+  customShippingZones = null,
   customSettings = {},
   customMaterials = {},
   referralCode = null
@@ -413,21 +462,20 @@ export function calculateOrderQuote({
     manufacturingSubtotal = Math.ceil(Math.max(rawSubtotal, minimum) / 5) * 5;
   }
 
-  // Packaging and Shipping Fees
-  const packagingFee = deliveryMode === "shipping" ? (Number(cfg.packaging_fee) || 25) : 0;
-  const actualPackagingCost = deliveryMode === "shipping" ? (Number(cfg.actual_packaging_cost) || 10) : 0;
+  // Packaging and Shipping Fees (single transparent zone delivery fee by default)
+  const packagingFee = deliveryMode === "shipping" ? Math.max(0, Number(cfg.packaging_fee) || 0) : 0;
+  const actualPackagingCost = deliveryMode === "shipping" ? Math.max(0, Number(cfg.actual_packaging_cost) || 10) : 0;
 
   let shippingFee = 0;
+  let shippingZone = null;
   if (deliveryMode === "shipping") {
-    const zone = DEFAULT_SHIPPING_ZONES[shippingZoneKey] || DEFAULT_SHIPPING_ZONES.alexandria;
-    shippingFee = zone.cost;
+    shippingZone = resolveShippingZone(customShippingZones || cfg.shipping_zones, shippingZoneKey);
+    shippingFee = Number(shippingZone.cost) || 0;
   }
 
-  const customerTotal = deliveryMode === "shipping" && !isMicroOrder
-    ? Math.max(Number(cfg.shipping_minimum) || 150, manufacturingSubtotal + packagingFee + shippingFee)
-    : manufacturingSubtotal + packagingFee + shippingFee;
+  const customerTotal = manufacturingSubtotal + packagingFee + shippingFee;
 
-  // Deposit: 50% of manufacturing subtotal
+  // Deposit: 50% of items/manufacturing subtotal; remaining 50% + shipping paid on delivery
   const depositPct = Number(cfg.deposit_percentage) || 0.50;
   const depositRequired = Math.ceil(manufacturingSubtotal * depositPct);
   const remainingBalance = customerTotal - depositRequired;
@@ -464,6 +512,7 @@ export function calculateOrderQuote({
     manufacturingSubtotal,
     packagingFee,
     shippingFee,
+    shippingZone,
     customerTotal,
     depositRequired,
     remainingBalance,
@@ -597,7 +646,7 @@ export function runPricingEngineTests() {
     passed: t4.manufacturingSubtotal === 50 && t4.isMicroOrder === true
   });
 
-  // Test 5: 6g PLA Nationwide Shipping (Alexandria) -> 50 EGP manufacturing + 25 packaging + 55 shipping = 130 EGP
+  // Test 5: 6g PLA Nationwide Shipping (Alexandria) -> 50 EGP manufacturing + 0 packaging + 55 shipping = 105 EGP
   const t5 = calculateOrderQuote({
     items: [{ weightGrams: 6, printHours: 0.2, materialKey: "pla" }],
     deliveryMode: "shipping",
@@ -607,9 +656,9 @@ export function runPricingEngineTests() {
     test: "Test 5: 6g PLA Micro Shipping Order",
     expectedSubtotal: 50,
     actualSubtotal: t5.manufacturingSubtotal,
-    expectedTotal: 130,
+    expectedTotal: 105,
     actualTotal: t5.customerTotal,
-    passed: t5.manufacturingSubtotal === 50 && t5.customerTotal === 130
+    passed: t5.manufacturingSubtotal === 50 && t5.customerTotal === 105
   });
 
   // Test 6: 20g PLA ElectraGo Referral Commission (5% of 70 EGP = 3.50 EGP)
